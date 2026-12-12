@@ -3,6 +3,7 @@ import re
 import io
 import csv
 import time
+import hashlib
 import threading
 import smtplib
 import requests
@@ -23,19 +24,23 @@ target_date = (now_ist - timedelta(days=1)).strftime("%Y-%m-%d")
 
 ZENODO_TOKEN = os.getenv("ZENODO_TOKEN", "").strip()
 PAGE_SIZE = 100 if ZENODO_TOKEN else 25
-MAX_WORKERS = 5 if ZENODO_TOKEN else 3
+MAX_WORKERS = 2
 MAX_API_RECORDS = 10000
+MAX_FULL_PDF_BYTES = 4 * 1024 * 1024  # Up to 4 MB full PDF (covers Page 1, 2 & Last Page)
 
-print(f"[INFO] Starting Fast Zenodo Scraper + MX Verifier (size={PAGE_SIZE}, workers={MAX_WORKERS}) for date: {target_date}", flush=True)
+print(f"[INFO] Starting Ultimate Zenodo Scraper + MX Verifier (size={PAGE_SIZE}, workers={MAX_WORKERS}) for date: {target_date}", flush=True)
 
 HISTORY_FILE = "all_collected_emails_history.txt"
 OUTPUT_CSV = f"zenodo_leads_{target_date}.csv"
-MAX_RUNTIME_SECONDS = 78 * 60
+MAX_RUNTIME_SECONDS = 82 * 60
 
 BLOCKED_PREFIXES = (
     "publish@", "editor@", "publisher@", "journal@", "contact@",
     "submission@", "submissions@", "admin@", "info@", "support@",
-    "noreply@", "no-reply@", "office@", "editorial@"
+    "noreply@", "no-reply@", "office@", "editorial@", "postmaster@",
+    "webmaster@", "hostmaster@", "abuse@", "helpdesk@", "help@",
+    "sales@", "marketing@", "billing@", "privacy@", "security@",
+    "enquiries@", "enquiry@", "feedback@", "service@", "services@"
 )
 BLOCKED_DOMAINS = (
     "zenodo.org", "doi.org", "creativecommons.org", "example.com",
@@ -57,6 +62,9 @@ MX_CACHE = {}
 mx_lock = threading.Lock()
 file_lock = threading.Lock()
 
+def hash_email(email):
+    return hashlib.sha256(email.lower().strip().encode("utf-8")).hexdigest()
+
 def build_headers():
     headers = {
         "User-Agent": "AcademicResearchHarvester/1.0 (mailto:research@example.org)",
@@ -64,7 +72,7 @@ def build_headers():
     }
     if ZENODO_TOKEN:
         headers["Authorization"] = f"Bearer {ZENODO_TOKEN}"
-        print("[INFO] Using ZENODO_TOKEN (authenticated fast mode).", flush=True)
+        print("[INFO] Using ZENODO_TOKEN (authenticated mode).", flush=True)
     else:
         print("[WARN] No ZENODO_TOKEN found; running in guest mode.", flush=True)
     return headers
@@ -72,17 +80,23 @@ def build_headers():
 def load_history():
     if not os.path.exists(HISTORY_FILE):
         return set()
+    seen = set()
     with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-        return set(line.strip().lower() for line in f if line.strip())
+        for line in f:
+            val = line.strip().lower()
+            if not val:
+                continue
+            seen.add(val if "@" not in val and len(val) == 64 else hash_email(val))
+    return seen
 
-def append_lead_threadsafe(row, email):
+def append_lead_threadsafe(row, email_hash):
     with file_lock:
         with open(OUTPUT_CSV, "a", newline="", encoding="utf-8-sig") as f:
             writer = csv.writer(f)
             writer.writerow(row)
             f.flush()
         with open(HISTORY_FILE, "a", encoding="utf-8") as f:
-            f.write(email + "\n")
+            f.write(email_hash + "\n")
             f.flush()
 
 def has_valid_mx(domain):
@@ -116,6 +130,16 @@ def clean_and_verify_email(raw_email):
         return None
     return email
 
+def extract_emails_from_text(text):
+    found = set()
+    if not text:
+        return found
+    for m in EMAIL_REGEX.findall(text):
+        verified = clean_and_verify_email(m)
+        if verified:
+            found.add(verified)
+    return found
+
 def extract_pdf_emails(pdf_bytes):
     found = set()
     try:
@@ -125,32 +149,50 @@ def extract_pdf_emails(pdf_bytes):
             for p in pages:
                 if 0 <= p < len(doc):
                     text = doc[p].get_text("text")
-                    for m in EMAIL_REGEX.findall(text):
-                        verified = clean_and_verify_email(m)
-                        if verified:
-                            found.add(verified)
+                    found.update(extract_emails_from_text(text))
             doc.close()
     except Exception:
         pass
     return found
 
-def gentle_get(session, url, params=None, timeout=40):
-    for attempt in range(3):
+def gentle_get(session, url, params=None, timeout=40, stream=False):
+    for attempt in range(5):
         try:
-            resp = session.get(url, params=params, timeout=timeout)
+            resp = session.get(url, params=params, timeout=timeout, stream=stream)
             if resp.status_code == 429:
-                wait_sec = int(resp.headers.get("Retry-After", 60))
-                print(f"[RATE-LIMIT 429] Sleeping {wait_sec}s...", flush=True)
+                resp.close()
+                try:
+                    raw_wait = int(float(resp.headers.get("Retry-After", 15)))
+                except Exception:
+                    raw_wait = 15
+                wait_sec = max(15, raw_wait) + (attempt * 10)
+                print(f"[RATE-LIMIT 429] Cooling down {wait_sec}s before retrying same file...", flush=True)
                 time.sleep(wait_sec)
                 continue
             return resp
         except requests.RequestException:
-            time.sleep(5)
+            time.sleep(4)
     return None
+
+def download_pdf_smart(session, pdf_link):
+    resp = gentle_get(session, pdf_link, timeout=35, stream=True)
+    if resp is None or resp.status_code != 200:
+        return b""
+    buf = io.BytesIO()
+    try:
+        for chunk in resp.iter_content(chunk_size=65536):
+            if chunk:
+                buf.write(chunk)
+                if buf.tell() >= MAX_FULL_PDF_BYTES:
+                    break
+    finally:
+        resp.close()
+    return buf.getvalue()
 
 def process_single_record(headers, item):
     rec_id = str(item.get("id", ""))
-    title = item.get("metadata", {}).get("title", "No Title")[:100]
+    meta = item.get("metadata", {})
+    title = meta.get("title", "No Title")[:100]
     files = item.get("files", [])
     pdf_link = next((f["links"]["self"] for f in files if f.get("key", "").lower().endswith(".pdf")), None)
 
@@ -162,15 +204,23 @@ def process_single_record(headers, item):
     if not pdf_link:
         return []
 
+    # 1. Check JSON metadata description/notes first
+    meta_text = f"{meta.get('description', '')} {meta.get('notes', '')}"
+    meta_emails = extract_emails_from_text(meta_text)
+    if meta_emails:
+        return [(em, title, pdf_link) for em in meta_emails]
+
+    # 2. Otherwise download & open PDF (covers Page 1, Page 2 & Last Page)
+    time.sleep(0.35)
     with requests.Session() as s:
         s.headers.update(headers)
-        pdf_resp = gentle_get(s, pdf_link, timeout=35)
-        if pdf_resp is not None and pdf_resp.status_code == 200:
-            emails = extract_pdf_emails(pdf_resp.content)
+        pdf_bytes = download_pdf_smart(s, pdf_link)
+        if pdf_bytes:
+            emails = extract_pdf_emails(pdf_bytes)
             return [(em, title, pdf_link) for em in emails]
     return []
 
-def run_query_slice(session, headers, base_api, query, label, date_str, seen_emails, new_emails, seen_record_ids, start_time, saved_count):
+def run_query_slice(session, headers, base_api, query, label, date_str, seen_hashes, new_hashes, seen_record_ids, start_time, saved_count):
     probe_params = {
         "q": query,
         "access_status": "open",
@@ -195,7 +245,7 @@ def run_query_slice(session, headers, base_api, query, label, date_str, seen_ema
 
     for pg in range(1, total_pages + 1):
         if time.time() - start_time > MAX_RUNTIME_SECONDS:
-            print("[INFO] Reached 78-min safety cutoff. Wrapping up & emailing CSV...", flush=True)
+            print("[INFO] Reached 82-min safety cutoff. Wrapping up & emailing CSV...", flush=True)
             break
 
         params = {
@@ -228,20 +278,22 @@ def run_query_slice(session, headers, base_api, query, label, date_str, seen_ema
             futures = [executor.submit(process_single_record, headers, item) for item in batch_items]
             for fut in as_completed(futures):
                 for em, title, pdf_link in fut.result():
-                    if em not in seen_emails and em not in new_emails:
-                        new_emails.add(em)
+                    em_hash = hash_email(em)
+                    if em_hash not in seen_hashes and em_hash not in new_hashes:
+                        new_hashes.add(em_hash)
                         saved_count += 1
-                        append_lead_threadsafe([em, "Verified MX", date_str, title, pdf_link], em)
-                        print(f"  [+] ({saved_count}) {em} [Verified MX]", flush=True)
+                        append_lead_threadsafe([em, "Verified MX", date_str, title, pdf_link], em_hash)
+                        masked = f"{em[0]}***@{em.split('@')[1]}"
+                        print(f"  [+] ({saved_count}) {masked} [Verified MX]", flush=True)
 
-        time.sleep(0.4)
+        time.sleep(0.6)
 
     return saved_count
 
 def harvest_zenodo_fast(date_str):
     start_time = time.time()
-    seen_emails = load_history()
-    print(f"[INFO] Loaded {len(seen_emails)} existing emails from history.", flush=True)
+    seen_hashes = load_history()
+    print(f"[INFO] Loaded {len(seen_hashes)} existing hashed records from history.", flush=True)
 
     with open(OUTPUT_CSV, "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f)
@@ -265,7 +317,7 @@ def harvest_zenodo_fast(date_str):
         total_daily = check_resp.json().get("hits", {}).get("total", 0)
     print(f"[INFO] Total daily papers for {date_str}: {total_daily}", flush=True)
 
-    new_emails = set()
+    new_hashes = set()
     seen_record_ids = set()
     saved_count = 0
 
@@ -283,7 +335,7 @@ def harvest_zenodo_fast(date_str):
             break
         saved_count = run_query_slice(
             session, headers, base_api, q, label, date_str,
-            seen_emails, new_emails, seen_record_ids, start_time, saved_count
+            seen_hashes, new_hashes, seen_record_ids, start_time, saved_count
         )
 
     return saved_count
