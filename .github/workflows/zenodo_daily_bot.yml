@@ -1,0 +1,50 @@
+name: Zenodo Daily Lead Bot
+
+on:
+  schedule:
+    - cron: '30 19 * * *'  # Daily 1:00 AM IST
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  run-zenodo-scraper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests pymupdf dnspython
+
+      - name: Run Fast Zenodo Scraper
+        env:
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          RECIPIENT_EMAIL: ${{ secrets.RECIPIENT_EMAIL }}
+          ZENODO_TOKEN: ${{ secrets.ZENODO_TOKEN }}
+        run: |
+          python zenodo_daily_scraper.py
+
+      - name: Save Updated Duplicate History to Repo
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action Bot"
+          cp all_collected_emails_history.txt /tmp/new_history.txt || touch /tmp/new_history.txt
+          git checkout -- all_collected_emails_history.txt || true
+          git pull --rebase origin main || true
+          cat /tmp/new_history.txt >> all_collected_emails_history.txt
+          sort -u all_collected_emails_history.txt -o all_collected_emails_history.txt
+          git add all_collected_emails_history.txt
+          git diff --quiet && git diff --staged --quiet || git commit -m "Update email history $(date -u +%F)"
+          git push origin main
