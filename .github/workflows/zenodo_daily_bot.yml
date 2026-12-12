@@ -2,49 +2,45 @@ name: Zenodo Daily Lead Bot
 
 on:
   schedule:
-    - cron: '30 19 * * *'  # Daily 1:00 AM IST
+    # Runs daily at 01:00 AM IST (19:30 UTC previous day)
+    - cron: '30 19 * * *'
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  run-zenodo-scraper:
+  scrape-and-mail:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 95
 
     steps:
-      - name: Checkout Repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.11
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: Install Dependencies
+      - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install requests pymupdf dnspython
 
-      - name: Run Fast Zenodo Scraper
+      - name: Run Zenodo Scraper
         env:
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           RECIPIENT_EMAIL: ${{ secrets.RECIPIENT_EMAIL }}
           ZENODO_TOKEN: ${{ secrets.ZENODO_TOKEN }}
-        run: |
-          python zenodo_daily_scraper.py
+        run: python zenodo_daily_scraper.py
 
-      - name: Save Updated Duplicate History to Repo
+      - name: Save SHA-256 duplicate history
+        if: always()
         run: |
-          git config --local user.email "action@github.com"
-          git config --local user.name "GitHub Action Bot"
-          cp all_collected_emails_history.txt /tmp/new_history.txt || touch /tmp/new_history.txt
-          git checkout -- all_collected_emails_history.txt || true
-          git pull --rebase origin main || true
-          cat /tmp/new_history.txt >> all_collected_emails_history.txt
-          sort -u all_collected_emails_history.txt -o all_collected_emails_history.txt
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
           git add all_collected_emails_history.txt
-          git diff --quiet && git diff --staged --quiet || git commit -m "Update email history $(date -u +%F)"
-          git push origin main
+          git diff --staged --quiet || git commit -m "Update deduplication history [skip ci]"
+          git push
