@@ -2,8 +2,8 @@ name: Zenodo Daily Lead Bot
 
 on:
   schedule:
-    # Runs daily at 01:00 AM IST (19:30 UTC previous day)
-    - cron: '30 19 * * *'
+    # Runs daily at 12:00 AM IST Midnight (18:30 UTC previous day)
+    - cron: '30 18 * * *'
   workflow_dispatch:
 
 permissions:
@@ -12,7 +12,7 @@ permissions:
 jobs:
   scrape-and-mail:
     runs-on: ubuntu-latest
-    timeout-minutes: 95
+    timeout-minutes: 350
 
     steps:
       - name: Checkout repository
