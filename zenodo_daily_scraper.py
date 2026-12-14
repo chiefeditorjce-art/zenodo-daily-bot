@@ -24,11 +24,12 @@ target_date = (now_ist - timedelta(days=1)).strftime("%Y-%m-%d")
 
 ZENODO_TOKEN = os.getenv("ZENODO_TOKEN", "").strip()
 PAGE_SIZE = 100 if ZENODO_TOKEN else 25
-MAX_WORKERS = 1  # Single worker avoids burst 429 rate-limits on Zenodo file CDN
+MAX_WORKERS = 2
+IGNORE_HISTORY = True  # Set to False after receiving this full batch CSV so daily duplicate filtering resumes
 MAX_API_RECORDS = 10000
 MAX_FULL_PDF_BYTES = 15 * 1024 * 1024  # Up to 15 MB so large PDFs keep last pages intact
 
-print(f"[INFO] Starting PDF-Only Zenodo Scraper + MX Verifier (size={PAGE_SIZE}, workers={MAX_WORKERS}) for date: {target_date}", flush=True)
+print(f"[INFO] Starting PDF-Only Zenodo Scraper + MX Verifier (size={PAGE_SIZE}, workers={MAX_WORKERS}, ignore_history={IGNORE_HISTORY}) for date: {target_date}", flush=True)
 
 HISTORY_FILE = "all_collected_emails_history.txt"
 OUTPUT_CSV = f"zenodo_leads_{target_date}.csv"
@@ -57,6 +58,7 @@ TYPO_FIXES = {
     "outlok.com": "outlook.com"
 }
 EMAIL_REGEX = re.compile(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b')
+FOOTNOTE_PREFIX_RE = re.compile(r'^[0-9¹²³⁴⁵⁶⁷⁸⁹⁰*†‡§]+')
 
 MX_CACHE = {}
 mx_lock = threading.Lock()
@@ -78,7 +80,7 @@ def build_headers():
     return headers
 
 def load_history():
-    if not os.path.exists(HISTORY_FILE):
+    if IGNORE_HISTORY or not os.path.exists(HISTORY_FILE):
         return set()
     seen = set()
     with open(HISTORY_FILE, "r", encoding="utf-8") as f:
@@ -134,10 +136,15 @@ def extract_emails_from_text(text):
     found = set()
     if not text:
         return found
-    for m in EMAIL_REGEX.findall(text):
-        verified = clean_and_verify_email(m)
-        if verified:
-            found.add(verified)
+    for raw in EMAIL_REGEX.findall(text):
+        candidate = raw.lower().strip()
+        stripped = FOOTNOTE_PREFIX_RE.sub("", candidate)
+        for option in (stripped, candidate):
+            if option and "@" in option:
+                verified = clean_and_verify_email(option)
+                if verified:
+                    found.add(verified)
+                    break
     return found
 
 def extract_pdf_emails(pdf_bytes):
@@ -206,7 +213,7 @@ def process_single_record(headers, item):
     if not pdf_link:
         return []
 
-    time.sleep(0.8)
+    time.sleep(0.4)
     with requests.Session() as s:
         s.headers.update(headers)
         pdf_bytes = download_pdf_smart(s, pdf_link)
@@ -281,7 +288,7 @@ def run_query_slice(session, headers, base_api, query, label, date_str, seen_has
                         masked = f"{em[0]}***@{em.split('@')[1]}"
                         print(f"  [+] ({saved_count}) {masked} [Verified MX]", flush=True)
 
-        time.sleep(1.0)
+        time.sleep(0.5)
 
     return saved_count
 
