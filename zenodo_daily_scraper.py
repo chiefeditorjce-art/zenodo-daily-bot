@@ -59,6 +59,9 @@ TYPO_FIXES = {
 }
 EMAIL_REGEX = re.compile(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b')
 FOOTNOTE_PREFIX_RE = re.compile(r'^[0-9¹²³⁴⁵⁶⁷⁸⁹⁰*†‡§]+')
+FOOTNOTE_SUFFIX_RE = re.compile(r'[¹²³⁴⁵⁶⁷⁸⁹⁰*†‡§]+$')
+VALID_USER_RE = re.compile(r'^[a-z0-9][a-z0-9._%+-]*$')
+VALID_DOMAIN_RE = re.compile(r'^[a-z0-9.-]+\.[a-z]{2,}$')
 
 MX_CACHE = {}
 mx_lock = threading.Lock()
@@ -116,15 +119,25 @@ def has_valid_mx(domain):
 
 def clean_and_verify_email(raw_email):
     email = raw_email.lower().strip()
-    if "@" not in email:
+    if email.count("@") != 1:
         return None
-    user_part, domain = email.rsplit("@", 1)
+    user_part, domain = email.split("@", 1)
+
+    if not user_part or not VALID_USER_RE.match(user_part):
+        return None
+    if len(user_part) < 2 and user_part.isdigit():
+        return None
+
+    domain = FOOTNOTE_SUFFIX_RE.sub("", domain)
     if domain in TYPO_FIXES:
         domain = TYPO_FIXES[domain]
-        email = f"{user_part}@{domain}"
+
+    email = f"{user_part}@{domain}"
+    if not VALID_DOMAIN_RE.match(domain):
+        return None
     if email.startswith(BLOCKED_PREFIXES):
         return None
-    if domain in BLOCKED_DOMAINS or domain.endswith((".png", ".jpg", ".pdf")):
+    if domain in BLOCKED_DOMAINS or domain.endswith((".png", ".jpg", ".pdf", ".doc", ".docx")):
         return None
     if not (6 <= len(email) <= 80):
         return None
@@ -141,6 +154,9 @@ def extract_emails_from_text(text):
         stripped = FOOTNOTE_PREFIX_RE.sub("", candidate)
         for option in (stripped, candidate):
             if option and "@" in option:
+                user_part = option.split("@", 1)[0]
+                if not user_part:
+                    continue
                 verified = clean_and_verify_email(option)
                 if verified:
                     found.add(verified)
