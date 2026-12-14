@@ -24,15 +24,15 @@ target_date = (now_ist - timedelta(days=1)).strftime("%Y-%m-%d")
 
 ZENODO_TOKEN = os.getenv("ZENODO_TOKEN", "").strip()
 PAGE_SIZE = 100 if ZENODO_TOKEN else 25
-MAX_WORKERS = 2
+MAX_WORKERS = 3
 MAX_API_RECORDS = 10000
-MAX_FULL_PDF_BYTES = 4 * 1024 * 1024  # Up to 4 MB full PDF (covers Page 1, 2 & Last Page)
+MAX_FULL_PDF_BYTES = 8 * 1024 * 1024  # Up to 8 MB per PDF so last page is never truncated
 
-print(f"[INFO] Starting Ultimate Zenodo Scraper + MX Verifier (size={PAGE_SIZE}, workers={MAX_WORKERS}) for date: {target_date}", flush=True)
+print(f"[INFO] Starting PDF-Only Zenodo Scraper + MX Verifier (size={PAGE_SIZE}, workers={MAX_WORKERS}) for date: {target_date}", flush=True)
 
 HISTORY_FILE = "all_collected_emails_history.txt"
 OUTPUT_CSV = f"zenodo_leads_{target_date}.csv"
-MAX_RUNTIME_SECONDS = 82 * 60
+MAX_RUNTIME_SECONDS = 320 * 60  # 5 hours 20 mins safe window (fits well within 6h public runner limit)
 
 BLOCKED_PREFIXES = (
     "publish@", "editor@", "publisher@", "journal@", "contact@",
@@ -145,11 +145,14 @@ def extract_pdf_emails(pdf_bytes):
     try:
         if b"%PDF" in pdf_bytes[:1024]:
             doc = fitz.open(stream=io.BytesIO(pdf_bytes), filetype="pdf")
-            pages = {0, 1, len(doc) - 1} if len(doc) > 0 else set()
-            for p in pages:
-                if 0 <= p < len(doc):
-                    text = doc[p].get_text("text")
-                    found.update(extract_emails_from_text(text))
+            total_pages = len(doc)
+            if total_pages > 0:
+                # Scan Page 1, Page 2, second-to-last page, and Last Page for maximum author email coverage
+                pages = {0, 1, max(0, total_pages - 2), total_pages - 1}
+                for p in sorted(pages):
+                    if 0 <= p < total_pages:
+                        text = doc[p].get_text("text")
+                        found.update(extract_emails_from_text(text))
             doc.close()
     except Exception:
         pass
@@ -166,7 +169,7 @@ def gentle_get(session, url, params=None, timeout=40, stream=False):
                 except Exception:
                     raw_wait = 15
                 wait_sec = max(15, raw_wait) + (attempt * 10)
-                print(f"[RATE-LIMIT 429] Cooling down {wait_sec}s before retrying same file...", flush=True)
+                print(f"[RATE-LIMIT 429] Cooling down {wait_sec}s before retrying...", flush=True)
                 time.sleep(wait_sec)
                 continue
             return resp
@@ -175,7 +178,7 @@ def gentle_get(session, url, params=None, timeout=40, stream=False):
     return None
 
 def download_pdf_smart(session, pdf_link):
-    resp = gentle_get(session, pdf_link, timeout=35, stream=True)
+    resp = gentle_get(session, pdf_link, timeout=40, stream=True)
     if resp is None or resp.status_code != 200:
         return b""
     buf = io.BytesIO()
@@ -204,14 +207,8 @@ def process_single_record(headers, item):
     if not pdf_link:
         return []
 
-    # 1. Check JSON metadata description/notes first
-    meta_text = f"{meta.get('description', '')} {meta.get('notes', '')}"
-    meta_emails = extract_emails_from_text(meta_text)
-    if meta_emails:
-        return [(em, title, pdf_link) for em in meta_emails]
-
-    # 2. Otherwise download & open PDF (covers Page 1, Page 2 & Last Page)
-    time.sleep(0.35)
+    # Strictly extract from PDF pages only (no JSON metadata shortcut)
+    time.sleep(0.25)
     with requests.Session() as s:
         s.headers.update(headers)
         pdf_bytes = download_pdf_smart(s, pdf_link)
@@ -245,7 +242,7 @@ def run_query_slice(session, headers, base_api, query, label, date_str, seen_has
 
     for pg in range(1, total_pages + 1):
         if time.time() - start_time > MAX_RUNTIME_SECONDS:
-            print("[INFO] Reached 82-min safety cutoff. Wrapping up & emailing CSV...", flush=True)
+            print("[INFO] Reached safety runtime cutoff. Wrapping up & emailing CSV...", flush=True)
             break
 
         params = {
@@ -263,7 +260,7 @@ def run_query_slice(session, headers, base_api, query, label, date_str, seen_has
             break
 
         hits = resp.json().get("hits", {}).get("hits", [])
-        print(f"[{label} | Page {pg}/{total_pages}] Processing {len(hits)} papers...", flush=True)
+        print(f"[{label} | Page {pg}/{total_pages}] Scanning {len(hits)} PDFs...", flush=True)
         if not hits:
             break
 
@@ -282,11 +279,11 @@ def run_query_slice(session, headers, base_api, query, label, date_str, seen_has
                     if em_hash not in seen_hashes and em_hash not in new_hashes:
                         new_hashes.add(em_hash)
                         saved_count += 1
-                        append_lead_threadsafe([em, "Verified MX", date_str, title, pdf_link], em_hash)
+                        append_lead_threadsafe([em, "Verified MX (PDF)", date_str, title, pdf_link], em_hash)
                         masked = f"{em[0]}***@{em.split('@')[1]}"
                         print(f"  [+] ({saved_count}) {masked} [Verified MX]", flush=True)
 
-        time.sleep(0.6)
+        time.sleep(0.5)
 
     return saved_count
 
@@ -349,10 +346,10 @@ def send_mail_with_csv(count):
         raise ValueError("Missing GMAIL_USER or GMAIL_APP_PASSWORD in GitHub Secrets!")
 
     msg = EmailMessage()
-    msg["Subject"] = f"Zenodo Daily Verified Leads ({target_date}) - {count} Emails"
+    msg["Subject"] = f"Zenodo Daily PDF Verified Leads ({target_date}) - {count} Emails"
     msg["From"] = gmail_user
     msg["To"] = recipient
-    msg.set_content(f"Attached are {count} MX-verified author emails harvested for {target_date}.")
+    msg.set_content(f"Attached are {count} MX-verified author emails extracted directly from PDFs for {target_date}.")
 
     if os.path.exists(OUTPUT_CSV):
         with open(OUTPUT_CSV, "rb") as f:
@@ -368,5 +365,5 @@ if __name__ == "__main__":
     try:
         total = harvest_zenodo_fast(target_date)
     finally:
-        print(f"[FINAL] Total MX-verified leads: {total}", flush=True)
+        print(f"[FINAL] Total PDF MX-verified leads: {total}", flush=True)
         send_mail_with_csv(total)
