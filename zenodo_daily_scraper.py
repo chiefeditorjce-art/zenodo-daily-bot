@@ -24,15 +24,15 @@ target_date = (now_ist - timedelta(days=1)).strftime("%Y-%m-%d")
 
 ZENODO_TOKEN = os.getenv("ZENODO_TOKEN", "").strip()
 PAGE_SIZE = 100 if ZENODO_TOKEN else 25
-MAX_WORKERS = 3
+MAX_WORKERS = 1  # Single worker avoids burst 429 rate-limits on Zenodo file CDN
 MAX_API_RECORDS = 10000
-MAX_FULL_PDF_BYTES = 8 * 1024 * 1024  # Up to 8 MB per PDF so last page is never truncated
+MAX_FULL_PDF_BYTES = 15 * 1024 * 1024  # Up to 15 MB so large PDFs keep last pages intact
 
 print(f"[INFO] Starting PDF-Only Zenodo Scraper + MX Verifier (size={PAGE_SIZE}, workers={MAX_WORKERS}) for date: {target_date}", flush=True)
 
 HISTORY_FILE = "all_collected_emails_history.txt"
 OUTPUT_CSV = f"zenodo_leads_{target_date}.csv"
-MAX_RUNTIME_SECONDS = 320 * 60  # 5 hours 20 mins safe window (fits well within 6h public runner limit)
+MAX_RUNTIME_SECONDS = 320 * 60
 
 BLOCKED_PREFIXES = (
     "publish@", "editor@", "publisher@", "journal@", "contact@",
@@ -147,7 +147,6 @@ def extract_pdf_emails(pdf_bytes):
             doc = fitz.open(stream=io.BytesIO(pdf_bytes), filetype="pdf")
             total_pages = len(doc)
             if total_pages > 0:
-                # Scan Page 1, Page 2, second-to-last page, and Last Page for maximum author email coverage
                 pages = {0, 1, max(0, total_pages - 2), total_pages - 1}
                 for p in sorted(pages):
                     if 0 <= p < total_pages:
@@ -158,7 +157,7 @@ def extract_pdf_emails(pdf_bytes):
         pass
     return found
 
-def gentle_get(session, url, params=None, timeout=40, stream=False):
+def gentle_get(session, url, params=None, timeout=45, stream=False):
     for attempt in range(5):
         try:
             resp = session.get(url, params=params, timeout=timeout, stream=stream)
@@ -178,7 +177,7 @@ def gentle_get(session, url, params=None, timeout=40, stream=False):
     return None
 
 def download_pdf_smart(session, pdf_link):
-    resp = gentle_get(session, pdf_link, timeout=40, stream=True)
+    resp = gentle_get(session, pdf_link, timeout=45, stream=True)
     if resp is None or resp.status_code != 200:
         return b""
     buf = io.BytesIO()
@@ -207,8 +206,7 @@ def process_single_record(headers, item):
     if not pdf_link:
         return []
 
-    # Strictly extract from PDF pages only (no JSON metadata shortcut)
-    time.sleep(0.25)
+    time.sleep(0.8)
     with requests.Session() as s:
         s.headers.update(headers)
         pdf_bytes = download_pdf_smart(s, pdf_link)
@@ -260,7 +258,7 @@ def run_query_slice(session, headers, base_api, query, label, date_str, seen_has
             break
 
         hits = resp.json().get("hits", {}).get("hits", [])
-        print(f"[{label} | Page {pg}/{total_pages}] Scanning {len(hits)} PDFs...", flush=True)
+        print(f"[{label} | Page {pg}/{total_pages}] Scanning {len(hits)} PDFs... (Total saved so far: {saved_count})", flush=True)
         if not hits:
             break
 
@@ -283,7 +281,7 @@ def run_query_slice(session, headers, base_api, query, label, date_str, seen_has
                         masked = f"{em[0]}***@{em.split('@')[1]}"
                         print(f"  [+] ({saved_count}) {masked} [Verified MX]", flush=True)
 
-        time.sleep(0.5)
+        time.sleep(1.0)
 
     return saved_count
 
