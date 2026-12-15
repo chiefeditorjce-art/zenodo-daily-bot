@@ -16,10 +16,11 @@ from email.message import EmailMessage
 
 # ==========================================
 # ENGINEERING-ONLY STATE-WISE FACULTY HARVESTER
-# Order: All Indian States (One State At A Time)
+# Starts Fresh From State 1 (Tamil Nadu) -> One State At A Time
 # Daily Limit: 5,000 MX-Verified Emails -> Auto Mail -> Auto Stop
 # ==========================================
 DAILY_TARGET_LIMIT = int(os.getenv("DAILY_TARGET_LIMIT", "5000").strip())
+RESET_PROGRESS = os.getenv("RESET_PROGRESS", "true").strip().lower() in ("1", "true", "yes")
 MAX_WORKERS = 4
 MAX_PAGES_PER_COLLEGE = 18
 MAX_RUNTIME_SECONDS = 310 * 60
@@ -67,14 +68,15 @@ ALL_INDIAN_STATES = [
 ]
 
 SEARCH_TEMPLATES = [
-    "{state} engineering college official website faculty",
-    "{state} institute of technology engineering colleges list",
-    "{state} B.Tech M.Tech engineering department faculty",
+    "{state} engineering colleges list official website",
+    "{state} B.Tech engineering colleges faculty email",
+    "{state} technical institute of technology colleges",
 ]
 
-ENGINEERING_HINTS = (
+STRONG_ENGINEERING_HINTS = (
     "engineering", "engg", "technology", "institute of technology",
     "b.tech", "btech", "m.tech", "mtech", "polytechnic", "iit", "nit", "iiit",
+    "dtu", "nsut", "pec", "bit", "vit", "mit", "srm", "amrita", "manipal",
     "cse", "ece", "eee", "mech", "mechanical", "civil", "electronics",
     "computer science", "information technology", "aeronautical", "chemical",
     "biotechnology", "mechatronics", "instrumentation", "metallurgy"
@@ -88,7 +90,8 @@ FACULTY_KEYWORDS = (
 
 NON_ENGINEERING_HINTS = (
     "arts and science", "commerce college", "law college", "homeopathy",
-    "ayurveda", "nursing college", "dental college", "pharmacy only"
+    "ayurveda", "nursing college", "dental college", "medical college",
+    "pharmacy college", "arts, science", "degree college of arts"
 )
 
 SKIP_DOMAINS = (
@@ -156,7 +159,7 @@ def load_history():
 
 
 def load_progress():
-    if os.path.exists(PROGRESS_FILE):
+    if not RESET_PROGRESS and os.path.exists(PROGRESS_FILE):
         try:
             with open(PROGRESS_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -164,11 +167,13 @@ def load_progress():
                     return data
         except Exception:
             pass
-    return {
+    fresh = {
         "current_state_index": 0,
         "completed_states": [],
         "visited_domains": [],
     }
+    save_progress(fresh)
+    return fresh
 
 
 def save_progress(progress):
@@ -272,24 +277,27 @@ def is_valid_engineering_domain(netloc, label_hint=""):
         return False
     if any(host == d or host.endswith("." + d) for d in SKIP_DOMAINS):
         return False
-    if not host.endswith((".ac.in", ".edu.in", ".edu", ".org.in", ".res.in", ".ernet.in", ".in", ".org")):
-        return False
 
     combined = f"{host} {label_hint}".lower()
     if any(bad in combined for bad in NON_ENGINEERING_HINTS):
         return False
-    return any(eng in combined for eng in ENGINEERING_HINTS)
+
+    if any(eng in combined for eng in STRONG_ENGINEERING_HINTS):
+        return True
+
+    # Allow academic Indian domains unless clearly non-engineering
+    return host.endswith((".ac.in", ".edu.in", ".edu"))
 
 
 def is_engineering_page_content(url, text_lower):
     if any(bad in text_lower for bad in NON_ENGINEERING_HINTS):
         return False
-    return any(eng in (url.lower() + " " + text_lower[:2000]) for eng in ENGINEERING_HINTS)
+    return any(eng in (url.lower() + " " + text_lower[:3000]) for eng in STRONG_ENGINEERING_HINTS)
 
 
 def discover_via_openalex(state_name, session):
     found = {}
-    for page in range(1, 6):
+    for page in range(1, 7):
         try:
             resp = session.get(
                 "https://api.openalex.org/institutions",
@@ -314,7 +322,7 @@ def discover_via_openalex(state_name, session):
                     host = parsed.netloc.lower().split(":")[0].lstrip("www.")
                     if is_valid_engineering_domain(host, name):
                         found[host] = f"{parsed.scheme}://{parsed.netloc}"
-            time.sleep(0.5)
+            time.sleep(0.4)
         except Exception:
             break
     print(f"[OPENALEX] Found {len(found)} engineering domains for {state_name}.", flush=True)
@@ -343,7 +351,7 @@ def discover_via_search_fallback(state_name, session):
             try:
                 r2 = session.get(
                     "https://www.bing.com/search",
-                    params={"q": query, "count": 20},
+                    params={"q": query, "count": 25},
                     timeout=15,
                 )
                 if r2.status_code == 200:
