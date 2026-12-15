@@ -16,15 +16,16 @@ from email.message import EmailMessage
 
 # ==========================================
 # EVERY-STATE ENGINEERING COLLEGE FACULTY HARVESTER
-# - Starts from State 1 (Tamil Nadu) -> moves to next state ONLY after all colleges of current state are done
-# - Engineering-focused discovery & non-engineering block (veterinary, medical, arts, law, pharmacy, etc.)
-# - Strict junk email prefix filter + MX verification + SHA-256 history deduplication
-# - Stops immediately at 5,000 daily verified emails -> emails state CSV(s) -> resumes next run
+# - IGNORE_HISTORY = True (does not skip past history emails; only deduplicates within current run)
+# - Starts fresh from Tamil Nadu (State 1/36) -> moves to next state ONLY after current state is done
+# - Engineering college discovery + strict junk email prefix block + MX check
+# - Stops at 5,000 daily verified emails -> emails state CSV(s) -> resumes next run
 # ==========================================
 DAILY_TARGET_LIMIT = int(os.getenv("DAILY_TARGET_LIMIT", "5000").strip())
-RESET_PROGRESS = os.getenv("RESET_PROGRESS", "false").strip().lower() in ("1", "true", "yes")
+RESET_PROGRESS = os.getenv("RESET_PROGRESS", "true").strip().lower() in ("1", "true", "yes")
+IGNORE_HISTORY = os.getenv("IGNORE_HISTORY", "true").strip().lower() in ("1", "true", "yes")
 MAX_WORKERS = 4
-MAX_PAGES_PER_COLLEGE = 18
+MAX_PAGES_PER_COLLEGE = 25
 MAX_RUNTIME_SECONDS = 310 * 60
 
 HISTORY_FILE = "all_collected_emails_history.txt"
@@ -74,6 +75,7 @@ SEARCH_TEMPLATES = [
     "{state} institute of technology engineering colleges",
     "{state} B.Tech B.E engineering colleges directory",
     "{state} polytechnic engineering college faculty",
+    "{state} autonomous engineering colleges list",
 ]
 
 FACULTY_KEYWORDS = (
@@ -168,7 +170,7 @@ def hash_email(email):
 
 
 def load_history():
-    if not os.path.exists(HISTORY_FILE):
+    if IGNORE_HISTORY or not os.path.exists(HISTORY_FILE):
         return set()
     seen = set()
     with open(HISTORY_FILE, "r", encoding="utf-8") as f:
@@ -220,9 +222,10 @@ def append_lead_threadsafe(csv_path, row, email_hash):
             writer = csv.writer(f)
             writer.writerow(row)
             f.flush()
-        with open(HISTORY_FILE, "a", encoding="utf-8") as f:
-            f.write(email_hash + "\n")
-            f.flush()
+        if not IGNORE_HISTORY:
+            with open(HISTORY_FILE, "a", encoding="utf-8") as f:
+                f.write(email_hash + "\n")
+                f.flush()
 
 
 def has_valid_mx(domain):
@@ -330,7 +333,7 @@ def discover_via_openalex(state_name, session):
         f"{state_name} university",
     ]
     for term in search_terms:
-        for page in range(1, 6):
+        for page in range(1, 7):
             try:
                 resp = session.get(
                     "https://api.openalex.org/institutions",
@@ -378,7 +381,7 @@ def discover_via_wikidata(state_name, session):
         FILTER(LANG(?locLabel) = "en" && CONTAINS(LCASE(?locLabel), LCASE("{escaped_state}")))
       }})
     }}
-    LIMIT 350
+    LIMIT 400
     """
     try:
         resp = session.get(
@@ -418,7 +421,7 @@ def discover_via_search_fallback(state_name, session):
 
         if not got_html:
             try:
-                r2 = session.get("https://www.bing.com/search", params={"q": query, "count": 25}, timeout=12)
+                r2 = session.get("https://www.bing.com/search", params={"q": query, "count": 30}, timeout=12)
                 if r2.status_code == 200:
                     got_html = r2.text
             except Exception:
@@ -505,7 +508,7 @@ def crawl_engineering_site(host, root_url):
                         if full_url not in priority_queue:
                             priority_queue.append(full_url)
                     else:
-                        if full_url not in queue and len(queue) < 25:
+                        if full_url not in queue and len(queue) < 35:
                             queue.append(full_url)
             except Exception:
                 continue
@@ -529,7 +532,8 @@ def send_mail_with_csvs(csv_files, total_saved, summary_lines):
     msg["To"] = recipient
     body = (
         f"Daily Engineering College Faculty Harvest Report ({ist_now}):\n"
-        f"Total New MX-Verified Faculty Emails Collected Today: {total_saved} (Target Cap: {DAILY_TARGET_LIMIT})\n\n"
+        f"Total MX-Verified Faculty Emails Collected Today: {total_saved} (Target Cap: {DAILY_TARGET_LIMIT})\n"
+        f"Ignore Past History Mode: {IGNORE_HISTORY}\n\n"
         + ("\n".join(summary_lines) if summary_lines else "No new faculty emails found in this run.")
     )
     msg.set_content(body)
@@ -560,7 +564,7 @@ def run_daily_state_harvest():
     completed_states = set(progress.get("completed_states", []))
 
     print(
-        f"[INFO] Starting Every-State Engineering Faculty Harvester | Total States={len(ALL_INDIAN_STATES)} | Daily Limit={DAILY_TARGET_LIMIT} | History={len(seen_hashes)}",
+        f"[INFO] Starting Every-State Engineering Faculty Harvester | States={len(ALL_INDIAN_STATES)} | Daily Limit={DAILY_TARGET_LIMIT} | IgnoreHistory={IGNORE_HISTORY} | LoadedHistory={len(seen_hashes)}",
         flush=True,
     )
 
