@@ -15,12 +15,14 @@ from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 
 # ==========================================
-# RELIABLE ENGINEERING FACULTY HARVESTER
-# Sources: OpenAlex API + Wikidata SPARQL (Official Websites) + Fallback Search
-# Daily Limit: 5,000 MX-Verified Emails -> Auto Mail -> Auto Stop
+# EVERY-STATE ENGINEERING COLLEGE FACULTY HARVESTER
+# - Starts from State 1 (Tamil Nadu) -> moves to next state ONLY after all colleges of current state are done
+# - Engineering-focused discovery & non-engineering block (veterinary, medical, arts, law, pharmacy, etc.)
+# - Strict junk email prefix filter + MX verification + SHA-256 history deduplication
+# - Stops immediately at 5,000 daily verified emails -> emails state CSV(s) -> resumes next run
 # ==========================================
 DAILY_TARGET_LIMIT = int(os.getenv("DAILY_TARGET_LIMIT", "5000").strip())
-RESET_PROGRESS = os.getenv("RESET_PROGRESS", "true").strip().lower() in ("1", "true", "yes")
+RESET_PROGRESS = os.getenv("RESET_PROGRESS", "false").strip().lower() in ("1", "true", "yes")
 MAX_WORKERS = 4
 MAX_PAGES_PER_COLLEGE = 18
 MAX_RUNTIME_SECONDS = 310 * 60
@@ -68,15 +70,29 @@ ALL_INDIAN_STATES = [
 ]
 
 SEARCH_TEMPLATES = [
-    "{state} engineering colleges official website",
-    "{state} institute of technology faculty",
-    "{state} B.Tech engineering colleges",
+    "{state} engineering colleges list official website",
+    "{state} institute of technology engineering colleges",
+    "{state} B.Tech B.E engineering colleges directory",
+    "{state} polytechnic engineering college faculty",
 ]
 
 FACULTY_KEYWORDS = (
     "faculty", "department", "dept", "staff", "professor", "people",
     "directory", "cse", "ece", "eee", "mech", "civil", "it", "ai",
-    "aiml", "ds", "m.tech", "b.tech", "engineering"
+    "aiml", "ds", "m.tech", "b.tech", "b.e", "engineering"
+)
+
+ENGINEERING_SIGNALS = (
+    "engineering", "engg", "technology", "institute of technology",
+    "b.tech", "btech", "m.tech", "mtech", "b.e", "polytechnic",
+    "iit", "nit", "iiit", "cse", "ece", "eee", "mech", "mechanical",
+    "civil", "electronics", "computer science", "information technology"
+)
+
+BLOCKED_COLLEGE_SIGNALS = (
+    "veterinary", "animal sciences", "tanuvas", "medical", "mbbs", "dental",
+    "bds", "pharmacy", "b.pharm", "nursing", "ayurveda", "homeopathy",
+    "arts and science", "arts & science", "commerce", "law college", "agriculture"
 )
 
 SKIP_DOMAINS = (
@@ -288,24 +304,33 @@ def extract_emails_from_html(html_text, soup):
     return found
 
 
-def is_valid_college_domain(netloc):
+def is_valid_engineering_college_domain(netloc, context_hint=""):
     host = netloc.lower().split(":")[0].lstrip("www.")
     if not host or "." not in host:
         return False
     if any(host == d or host.endswith("." + d) for d in SKIP_DOMAINS):
         return False
-    return host.endswith((".ac.in", ".edu.in", ".edu", ".org.in", ".res.in", ".ernet.in", ".in", ".org"))
+
+    combined = f"{host} {context_hint}".lower()
+    if any(bad in combined for bad in BLOCKED_COLLEGE_SIGNALS):
+        return False
+
+    if any(eng in combined for eng in ENGINEERING_SIGNALS):
+        return True
+
+    return host.endswith((".ac.in", ".edu.in", ".edu"))
 
 
 def discover_via_openalex(state_name, session):
     found = {}
     search_terms = [
-        state_name,
         f"{state_name} engineering",
         f"{state_name} technology",
+        f"{state_name} college",
+        f"{state_name} university",
     ]
     for term in search_terms:
-        for page in range(1, 5):
+        for page in range(1, 6):
             try:
                 resp = session.get(
                     "https://api.openalex.org/institutions",
@@ -323,21 +348,21 @@ def discover_via_openalex(state_name, session):
                 if not results:
                     break
                 for item in results:
+                    name = item.get("display_name") or ""
                     hp = (item.get("homepage_url") or "").strip()
                     if hp.startswith(("http://", "https://")):
                         parsed = urllib.parse.urlparse(hp)
                         host = parsed.netloc.lower().split(":")[0].lstrip("www.")
-                        if is_valid_college_domain(host):
+                        if is_valid_engineering_college_domain(host, name):
                             found[host] = f"{parsed.scheme}://{parsed.netloc}"
                 time.sleep(0.3)
             except Exception:
                 break
-    print(f"[OPENALEX] Found {len(found)} domains for {state_name}.", flush=True)
+    print(f"[OPENALEX] Found {len(found)} engineering college domains for {state_name}.", flush=True)
     return found
 
 
 def discover_via_wikidata(state_name, session):
-    """Fetches Indian universities/colleges and official websites from Wikidata SPARQL API."""
     found = {}
     escaped_state = state_name.replace('"', '\\"')
     sparql = f"""
@@ -353,7 +378,7 @@ def discover_via_wikidata(state_name, session):
         FILTER(LANG(?locLabel) = "en" && CONTAINS(LCASE(?locLabel), LCASE("{escaped_state}")))
       }})
     }}
-    LIMIT 300
+    LIMIT 350
     """
     try:
         resp = session.get(
@@ -365,15 +390,16 @@ def discover_via_wikidata(state_name, session):
         if resp.status_code == 200:
             bindings = resp.json().get("results", {}).get("bindings", [])
             for row in bindings:
+                label = row.get("itemLabel", {}).get("value") or ""
                 ws = (row.get("website", {}).get("value") or "").strip()
                 if ws.startswith(("http://", "https://")):
                     parsed = urllib.parse.urlparse(ws)
                     host = parsed.netloc.lower().split(":")[0].lstrip("www.")
-                    if is_valid_college_domain(host):
+                    if is_valid_engineering_college_domain(host, label):
                         found[host] = f"{parsed.scheme}://{parsed.netloc}"
     except Exception:
         pass
-    print(f"[WIKIDATA] Found {len(found)} domains for {state_name}.", flush=True)
+    print(f"[WIKIDATA] Found {len(found)} engineering college domains for {state_name}.", flush=True)
     return found
 
 
@@ -392,7 +418,7 @@ def discover_via_search_fallback(state_name, session):
 
         if not got_html:
             try:
-                r2 = session.get("https://www.bing.com/search", params={"q": query, "count": 20}, timeout=12)
+                r2 = session.get("https://www.bing.com/search", params={"q": query, "count": 25}, timeout=12)
                 if r2.status_code == 200:
                     got_html = r2.text
             except Exception:
@@ -402,6 +428,7 @@ def discover_via_search_fallback(state_name, session):
             soup = BeautifulSoup(got_html, "html.parser")
             for a in soup.find_all("a", href=True):
                 href = a["href"].strip()
+                label = a.get_text(" ", strip=True)
                 if "uddg=" in href:
                     parsed_qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
                     real_url = parsed_qs.get("uddg", [""])[0]
@@ -411,7 +438,7 @@ def discover_via_search_fallback(state_name, session):
                 if real_url.startswith(("http://", "https://")):
                     parsed = urllib.parse.urlparse(real_url)
                     host = parsed.netloc.lower().split(":")[0].lstrip("www.")
-                    if is_valid_college_domain(host):
+                    if is_valid_engineering_college_domain(host, f"{label} {real_url}"):
                         found[host] = f"{parsed.scheme}://{parsed.netloc}"
         time.sleep(1.0)
     return found
@@ -426,7 +453,7 @@ def discover_engineering_colleges_for_state(state_name):
     discovered_roots.update(discover_via_wikidata(state_name, session))
     discovered_roots.update(discover_via_search_fallback(state_name, session))
 
-    print(f"[DISCOVERY] Total {len(discovered_roots)} candidate college domains for {state_name}.", flush=True)
+    print(f"[DISCOVERY] Total {len(discovered_roots)} engineering college domains for {state_name}.", flush=True)
     return discovered_roots
 
 
@@ -533,7 +560,7 @@ def run_daily_state_harvest():
     completed_states = set(progress.get("completed_states", []))
 
     print(
-        f"[INFO] Starting Engineering Faculty Harvester | Total States={len(ALL_INDIAN_STATES)} | Daily Limit={DAILY_TARGET_LIMIT} | History={len(seen_hashes)}",
+        f"[INFO] Starting Every-State Engineering Faculty Harvester | Total States={len(ALL_INDIAN_STATES)} | Daily Limit={DAILY_TARGET_LIMIT} | History={len(seen_hashes)}",
         flush=True,
     )
 
@@ -566,7 +593,7 @@ def run_daily_state_harvest():
         print(f"\n================ [STATE {idx + 1}/{len(ALL_INDIAN_STATES)}: {state_name} -> {state_csv}] ================", flush=True)
         college_map = discover_engineering_colleges_for_state(state_name)
         pending_colleges = [(h, u) for h, u in college_map.items() if h not in visited_domains]
-        print(f"[INFO] {state_name}: {len(pending_colleges)} pending college domains to crawl.", flush=True)
+        print(f"[INFO] {state_name}: {len(pending_colleges)} pending engineering college domains to crawl.", flush=True)
 
         progress["current_state_index"] = idx
         save_progress(progress)
@@ -604,7 +631,7 @@ def run_daily_state_harvest():
                                 touched_csvs.append(state_csv)
                             append_lead_threadsafe(
                                 state_csv,
-                                [state_name, host, em, "Verified MX (Faculty)", src_url, ist_date],
+                                [state_name, host, em, "Verified MX (Engineering Faculty)", src_url, ist_date],
                                 em_hash,
                             )
                             masked = f"{em[0]}***@{em.split('@')[1]}"
@@ -624,7 +651,7 @@ def run_daily_state_harvest():
             progress["completed_states"] = list(completed_states)
             progress["visited_domains"] = list(visited_domains)
             save_progress(progress)
-            print(f"[STATE COMPLETE] All colleges crawled for {state_name}! Moving to next state...", flush=True)
+            print(f"[STATE COMPLETE] All engineering colleges crawled for {state_name}! Moving to next state...", flush=True)
         else:
             print(f"[STATE IN PROGRESS] Stopping run on {state_name}; next run will continue remaining colleges of {state_name}.", flush=True)
             break
