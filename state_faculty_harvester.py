@@ -16,9 +16,9 @@ from email.message import EmailMessage
 
 # ==========================================
 # STATE-WISE ENGINEERING COLLEGE FACULTY HARVESTER
-# - Starts from Tamil Nadu (State 1/36) -> moves to next state ONLY after current state is done
-# - Discovery via OpenAlex (Institutions + Works) + ROR API + Fallback Search (no cloud search-engine hang)
-# - Strict junk email prefix block + MX verification + IGNORE_HISTORY=true
+# - Uses curated engineering college domains per state + OpenAlex/ROR expansion (no search-engine block hang)
+# - Strict junk email prefix filter + MX verification + IGNORE_HISTORY=true
+# - Moves to next state ONLY after all domains of current state are crawled
 # - Stops at 5,000 daily verified emails -> emails state CSV(s) -> resumes next run
 # ==========================================
 DAILY_TARGET_LIMIT = int(os.getenv("DAILY_TARGET_LIMIT", "5000").strip())
@@ -70,12 +70,76 @@ ALL_INDIAN_STATES = [
     "Lakshadweep",
 ]
 
-SEARCH_TEMPLATES = [
-    "{state} engineering colleges list official website",
-    "{state} institute of technology engineering colleges",
-    "{state} B.Tech B.E engineering colleges faculty",
-    "{state} polytechnic engineering college faculty",
-]
+ENGINEERING_COLLEGE_SEEDS = {
+    "Tamil Nadu": [
+        "annauniv.edu", "iitm.ac.in", "nitt.edu", "iiitdm.ac.in", "vit.ac.in",
+        "srmist.edu.in", "amrita.edu", "psgtech.edu", "ssn.edu.in", "tce.edu",
+        "cit.edu.in", "kongu.edu", "mepcoeng.ac.in", "svce.ac.in", "stjosephs.ac.in",
+        "sathyabama.ac.in", "veltech.edu.in", "saveetha.com", "rajalakshmi.org",
+        "panimalar.ac.in", "easwari.srmrmp.edu.in", "kct.ac.in", "kec.ac.in",
+        "bitathy.edu.in", "klu.ac.in", "karunya.edu", "sastra.edu", "prist.ac.in",
+        "ceg.annauniv.edu", "mitindia.edu", "actech.annauniv.edu", "sap.annauniv.edu",
+        "gct.ac.in", "accet.ac.in", "psnacet.edu.in", "muthayammal.in",
+        "sonatech.ac.in", "kiot.ac.in", "velammal.edu.in", "velammalitech.edu.in",
+        "rmkec.ac.in", "rmd.ac.in", "rmkcet.ac.in", "jec.ac.in", "jerusalemengg.ac.in",
+        "sairam.edu.in", "sairamit.edu.in", "hindustanuniv.ac.in", "bsacet.in",
+        "crescent.education", "stxavierengg.edu.in", "francisxavier.ac.in",
+        "rset.edu.in", "bmscollege.in", "bannari.ac.in", "nandhaengg.org",
+        "ksrct.ac.in", "ksrce.ac.in", "velalar.ac.in", "erodeengg.com",
+        "sengunthar.ac.in", "tagoreengg.edu.in", "prathyusha.edu.in", "meenakshi.edu.in",
+        "jeppiaar.org", "jeppiaarinstitute.org", "stjosephstechnology.ac.in",
+        "vickramce.org", "klncit.edu.in", "solamalai.org", "psvpec.in",
+        "arpavijayan.edu.in", "adhiparasakthi.in", "skcet.ac.in", "skct.edu.in",
+        "srec.ac.in", "siet.ac.in", "kpriet.ac.in", "hicas.ac.in",
+        "drngpit.ac.in", "ranganathan.ac.in", "miet.edu", "saranathan.ac.in",
+        "mamce.org", "care.ac.in", "jbr.edu.in", "vcet.ac.in",
+    ],
+    "Kerala": [
+        "nitc.ac.in", "cusat.ac.in", "cet.ac.in", "tkmce.ac.in", "mec.ac.in",
+        "fisat.ac.in", "rajagiri.edu", "rit.ac.in", "gecidukki.ac.in", "gecskp.ac.in",
+        "gec Thrissur.ac.in".replace(" ", ""), "gectcr.ac.in", "mace.ac.in", "mbcet.ac.in",
+        "ajce.in", "saintgits.org", "scmsgroup.org", "vjcet.org", "mgits.ac.in",
+        "vidyaacademy.ac.in", "sahrdaya.ac.in", "lourdesmatha.in", "ukfcet.ac.in",
+        "karunya.edu", "amrita.edu",
+    ],
+    "Karnataka": [
+        "iisc.ac.in", "nitk.edu.in", "iiitb.ac.in", "rvce.edu.in", "msrit.edu",
+        "bmsce.ac.in", "pes.edu", "dsce.edu.in", "nie.ac.in", "sjce.ac.in",
+        "sit.ac.in", "bmsit.ac.in", "nmit.ac.in", "cmrit.ac.in", "rnsit.ac.in",
+        "acharya.ac.in", "revaschool.edu.in", "reca.edu.in", "kleTech.ac.in".lower(),
+        "sdmcet.ac.in", "nieit.ac.in", "vvce.ac.in", "jssateb.ac.in", "manipal.edu",
+        "mitmanipal.in", "nmamit.nitte.edu.in", "sahyadri.edu.in", "mite.ac.in",
+    ],
+    "Maharashtra": [
+        "iitb.ac.in", "vnit.ac.in", "coep.org.in", "vjti.ac.in", "pict.edu",
+        "vit.edu", "viit.ac.in", "spit.ac.in", "djsce.ac.in", "somaiya.edu",
+        "cumminscollege.in", "pccoe.com", "mitaoe.ac.in", "mitwpu.edu.in",
+        "walchandsangli.ac.in", "ycce.edu", "rknec.edu", "sinhgad.edu",
+        "gcoe.ac.in", "gcoea.ac.in", "ictmumbai.edu.in", "iiitn.ac.in",
+    ],
+    "Gujarat": [
+        "iitgn.ac.in", "svnit.ac.in", "daiict.ac.in", "nirmauni.ac.in", "ldce.ac.in",
+        "pdpu.ac.in", "pdeu.ac.in", "charusat.ac.in", "ddu.ac.in", "bvmengineering.ac.in",
+        "vgecg.ac.in", "gecg28.ac.in", "scet.ac.in", "marwadiuniversity.ac.in",
+        "rkuniversity.ac.in", "paruluniversity.ac.in", "gtu.ac.in",
+    ],
+    "Andhra Pradesh": [
+        "iittp.ac.in", "nitandhra.ac.in", "iiits.ac.in", "auvizag.edu.in",
+        "jntuk.edu.in", "jntua.ac.in", "kluniversity.in", "vignan.ac.in",
+        "vitap.ac.in", "srmap.edu.in", "gitam.edu", "vrsec.ac.in",
+        "gvpce.ac.in", "anits.edu.in", "rcee.ac.in", "kitsguntur.ac.in",
+        "svuce.edu.in", "svec.edu.in", "svecw.edu.in", "vishnu.edu.in",
+        "srkrec.edu.in", "mvgrce.edu.in", "rgukt.in", "rguktn.ac.in",
+    ],
+    "Telangana": [
+        "iith.ac.in", "nitw.ac.in", "iiit.ac.in", "jntuh.ac.in", "osmania.ac.in",
+        "cbit.ac.in", "vnrvjiet.in", "griet.ac.in", "cvr.ac.in", "mgit.ac.in",
+        "vasavi.ac.in", "bvrithyderabad.edu.in", "bvrit.ac.in", "kmit.in",
+        "ngit.ac.in", "iare.ac.in", "cmrcet.ac.in", "mlrit.ac.in",
+        "vardhaman.org", "sreenidhi.edu.in", "snist.edu.in", "mahindrauniversity.edu.in",
+        "woxsen.edu.in", "anurag.edu.in",
+    ],
+}
 
 FACULTY_KEYWORDS = (
     "faculty", "department", "dept", "staff", "professor", "people",
@@ -325,27 +389,26 @@ def is_valid_engineering_college_domain(netloc, context_hint=""):
     return host.endswith((".ac.in", ".edu.in", ".edu"))
 
 
-def discover_via_openalex(state_name, session):
+def discover_engineering_colleges_for_state(state_name):
     found = {}
-    search_terms = [
-        f"{state_name} engineering",
-        f"{state_name} technology",
-        f"{state_name} institute",
-        f"{state_name} college",
-        f"{state_name} university",
-        state_name,
-    ]
-    for term in search_terms:
-        for page in range(1, 8):
+
+    # 1. Curated seed engineering college domains for the state
+    for seed_host in ENGINEERING_COLLEGE_SEEDS.get(state_name, []):
+        h = seed_host.lower().lstrip("www.")
+        if is_valid_engineering_college_domain(h, state_name):
+            found[h] = f"https://{h}"
+
+    session = requests.Session()
+    session.headers.update(HEADERS)
+
+    # 2. OpenAlex expansion
+    for term in (f"{state_name} engineering", f"{state_name} technology", f"{state_name} institute"):
+        for page in range(1, 5):
             try:
                 resp = session.get(
                     "https://api.openalex.org/institutions",
-                    params={
-                        "search": term,
-                        "per-page": 200,
-                        "page": page,
-                    },
-                    timeout=18,
+                    params={"search": term, "per-page": 200, "page": page},
+                    timeout=15,
                 )
                 if resp.status_code != 200:
                     break
@@ -367,53 +430,15 @@ def discover_via_openalex(state_name, session):
             except Exception:
                 break
 
-    # Also pull engineering college institutions from OpenAlex Works authored in India matching state
+    # 3. ROR expansion
     try:
-        w_resp = session.get(
-            "https://api.openalex.org/works",
-            params={
-                "search": f"{state_name} engineering college",
-                "filter": "authorships.institutions.country_code:IN",
-                "per-page": 100,
-            },
-            timeout=18,
+        r_resp = session.get(
+            "https://api.ror.org/organizations",
+            params={"query": f"{state_name} engineering", "filter": "country.country_code:IN"},
+            timeout=12,
         )
-        if w_resp.status_code == 200:
-            for w in (w_resp.json().get("results") or []):
-                for auth in (w.get("authorships") or []):
-                    for inst in (auth.get("institutions") or []):
-                        iname = inst.get("display_name") or ""
-                        ihp = (inst.get("homepage_url") or "").strip()
-                        if ihp.startswith(("http://", "https://")):
-                            parsed = urllib.parse.urlparse(ihp)
-                            host = parsed.netloc.lower().split(":")[0].lstrip("www.")
-                            if is_valid_engineering_college_domain(host, f"{iname} {state_name}"):
-                                found[host] = f"{parsed.scheme}://{parsed.netloc}"
-    except Exception:
-        pass
-
-    print(f"[OPENALEX] Found {len(found)} engineering college domains for {state_name}.", flush=True)
-    return found
-
-
-def discover_via_ror(state_name, session):
-    """Fetches Indian engineering & technical institutions from ROR API."""
-    found = {}
-    queries = [
-        f"{state_name} engineering",
-        f"{state_name} institute of technology",
-        f"{state_name} college",
-    ]
-    for q in queries:
-        try:
-            resp = session.get(
-                "https://api.ror.org/organizations",
-                params={"query": q, "filter": "country.country_code:IN"},
-                timeout=15,
-            )
-            if resp.status_code != 200:
-                continue
-            for item in (resp.json().get("items") or []):
+        if r_resp.status_code == 200:
+            for item in (r_resp.json().get("items") or []):
                 org = item.get("organization") or item
                 name = org.get("name") or ""
                 for link in (org.get("links") or []):
@@ -422,76 +447,11 @@ def discover_via_ror(state_name, session):
                         host = parsed.netloc.lower().split(":")[0].lstrip("www.")
                         if is_valid_engineering_college_domain(host, f"{name} {state_name}"):
                             found[host] = f"{parsed.scheme}://{parsed.netloc}"
-            time.sleep(0.3)
-        except Exception:
-            continue
-    print(f"[ROR] Found {len(found)} engineering college domains for {state_name}.", flush=True)
+    except Exception:
+        pass
+
+    print(f"[DISCOVERY] Total {len(found)} engineering college domains for {state_name}.", flush=True)
     return found
-
-
-def _unwrap_search_target(raw_href):
-    href = (raw_href or "").strip()
-    if not href:
-        return ""
-    if "/url?" in href or "url?q=" in href:
-        qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
-        target = (qs.get("q") or qs.get("url") or [""])[0]
-        if target:
-            return target
-    if "uddg=" in href:
-        qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
-        target = (qs.get("uddg") or [""])[0]
-        if target:
-            return target
-    return href
-
-
-def discover_via_search_fallback(state_name, session):
-    found = {}
-    for tmpl in SEARCH_TEMPLATES:
-        query = tmpl.format(state=state_name)
-        got_html = ""
-        try:
-            r1 = session.get("https://lite.duckduckgo.com/lite/", params={"q": query}, timeout=10)
-            if r1.status_code == 200 and "result-link" in r1.text:
-                got_html = r1.text
-        except Exception:
-            pass
-
-        if not got_html:
-            try:
-                r2 = session.get("https://www.bing.com/search", params={"q": query, "count": 25}, timeout=10)
-                if r2.status_code == 200:
-                    got_html = r2.text
-            except Exception:
-                pass
-
-        if got_html:
-            soup = BeautifulSoup(got_html, "html.parser")
-            for a in soup.find_all("a", href=True):
-                real_url = _unwrap_search_target(a["href"])
-                label = a.get_text(" ", strip=True)
-                if real_url.startswith(("http://", "https://")):
-                    parsed = urllib.parse.urlparse(real_url)
-                    host = parsed.netloc.lower().split(":")[0].lstrip("www.")
-                    if is_valid_engineering_college_domain(host, f"{label} {real_url}"):
-                        found[host] = f"{parsed.scheme}://{parsed.netloc}"
-        time.sleep(0.8)
-    print(f"[SEARCH-FALLBACK] Found {len(found)} engineering college domains for {state_name}.", flush=True)
-    return found
-
-
-def discover_engineering_colleges_for_state(state_name):
-    session = requests.Session()
-    session.headers.update(HEADERS)
-
-    discovered_roots = {}
-    discovered_roots.update(discover_via_openalex(state_name, session))
-    discovered_roots.update(discover_via_ror(state_name, session))
-    discovered_roots.update(discover_via_search_fallback(state_name, session))
-
-    print(f"[DISCOVERY] Total {len(discovered_roots)} engineering college domains for {state_name}.", flush=True)
-    return discovered_roots
 
 
 def crawl_engineering_site(host, root_url):
