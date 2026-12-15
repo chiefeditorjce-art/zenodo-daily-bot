@@ -15,10 +15,11 @@ from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 
 # ==========================================
-# EVERY-STATE ENGINEERING COLLEGE FACULTY HARVESTER
-# - Starts fresh from Tamil Nadu (State 1/36) -> moves to next state ONLY after current state is done
-# - Multi-source discovery: OpenAlex + Wikidata + Wikipedia/Directory external college links + Search fallback
-# - Strict junk email prefix block + MX verification + 5,000 daily verified cap -> Auto Mail -> Auto Stop
+# BRAVE-SEARCH-FIRST STATE-WISE ENGINEERING FACULTY HARVESTER
+# - Starts from Tamil Nadu (State 1/36) -> moves to next state ONLY after current state is done
+# - Primary discovery: Brave Search (paginated results) + Google + OpenAlex + Wikidata + Wikipedia + Bing/DDG fallback
+# - Strict junk email prefix block + MX verification + IGNORE_HISTORY=true
+# - Stops at 5,000 daily verified emails -> emails state CSV(s) -> resumes next run
 # ==========================================
 DAILY_TARGET_LIMIT = int(os.getenv("DAILY_TARGET_LIMIT", "5000").strip())
 RESET_PROGRESS = os.getenv("RESET_PROGRESS", "true").strip().lower() in ("1", "true", "yes")
@@ -72,9 +73,9 @@ ALL_INDIAN_STATES = [
 SEARCH_TEMPLATES = [
     "{state} engineering colleges list official website",
     "{state} institute of technology engineering colleges",
-    "{state} B.Tech B.E engineering colleges directory",
-    "{state} polytechnic engineering college faculty",
-    "{state} autonomous engineering colleges list",
+    "{state} B.Tech B.E engineering colleges faculty",
+    "{state} autonomous engineering colleges directory",
+    "{state} polytechnic engineering college contact email",
 ]
 
 FACULTY_KEYWORDS = (
@@ -101,6 +102,7 @@ SKIP_DOMAINS = (
     "collegedunia.com", "careers360.com", "getmyuni.com", "targetstudy.com",
     "justdial.com", "indiamart.com", "facebook.com", "instagram.com",
     "linkedin.com", "twitter.com", "x.com", "youtube.com", "google.com",
+    "google.co.in", "gstatic.com", "brave.com", "search.brave.com",
     "duckduckgo.com", "bing.com", "yahoo.com", "amazon.in", "flipkart.com",
     "quora.com", "reddit.com", "aicte-india.org", "ugc.ac.in", "nirfindia.org",
     "openalex.org"
@@ -155,8 +157,9 @@ file_lock = threading.Lock()
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://search.brave.com/",
 }
 
 
@@ -324,6 +327,112 @@ def is_valid_engineering_college_domain(netloc, context_hint=""):
     return host.endswith((".ac.in", ".edu.in", ".edu"))
 
 
+def _unwrap_search_target(raw_href):
+    href = (raw_href or "").strip()
+    if not href:
+        return ""
+    if "/url?" in href or "url?q=" in href:
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+        target = (qs.get("q") or qs.get("url") or [""])[0]
+        if target:
+            return target
+    if "uddg=" in href:
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+        target = (qs.get("uddg") or [""])[0]
+        if target:
+            return target
+    return href
+
+
+def discover_via_brave(state_name, session):
+    """Queries Brave Search (search.brave.com) across result pages for engineering college domains."""
+    found = {}
+    rate_limited = False
+
+    for tmpl in SEARCH_TEMPLATES:
+        if rate_limited:
+            break
+        query = tmpl.format(state=state_name)
+        print(f"[BRAVE] Searching: '{query}'", flush=True)
+
+        for page_num in (0, 1, 2):
+            try:
+                resp = session.get(
+                    "https://search.brave.com/search",
+                    params={"q": query, "offset": str(page_num * 10), "source": "web"},
+                    timeout=14,
+                )
+                body_lower = resp.text.lower()
+                if resp.status_code in (429, 503) or "captcha" in body_lower or "too many requests" in body_lower:
+                    print("[BRAVE] Rate-limit / challenge detected; moving to fallback sources.", flush=True)
+                    rate_limited = True
+                    break
+                if resp.status_code != 200:
+                    break
+
+                soup = BeautifulSoup(resp.text, "html.parser")
+                page_added = 0
+                for a in soup.find_all("a", href=True):
+                    target = _unwrap_search_target(a["href"])
+                    if not target.startswith(("http://", "https://")):
+                        continue
+                    parsed = urllib.parse.urlparse(target)
+                    host = parsed.netloc.lower().split(":")[0].lstrip("www.")
+                    label = a.get_text(" ", strip=True)
+                    if is_valid_engineering_college_domain(host, f"{label} {target}"):
+                        root_url = f"{parsed.scheme}://{parsed.netloc}"
+                        if host not in found:
+                            found[host] = root_url
+                            page_added += 1
+
+                if page_added == 0 and page_num > 0:
+                    break
+                time.sleep(1.4)
+            except Exception as exc:
+                print(f"[BRAVE-WARN] '{query}' (page={page_num}): {exc}", flush=True)
+                break
+
+    print(f"[BRAVE] Found {len(found)} engineering college domains for {state_name}.", flush=True)
+    return found
+
+
+def discover_via_google(state_name, session):
+    found = {}
+    blocked = False
+    for tmpl in SEARCH_TEMPLATES:
+        if blocked:
+            break
+        query = tmpl.format(state=state_name)
+        for start_offset in (0, 10):
+            try:
+                resp = session.get(
+                    "https://www.google.com/search",
+                    params={"q": query, "num": "10", "start": str(start_offset), "hl": "en"},
+                    timeout=12,
+                )
+                body_lower = resp.text.lower()
+                if resp.status_code in (429, 503) or "sorry/index" in body_lower or "unusual traffic" in body_lower:
+                    blocked = True
+                    break
+                if resp.status_code != 200:
+                    break
+                soup = BeautifulSoup(resp.text, "html.parser")
+                for a in soup.find_all("a", href=True):
+                    target = _unwrap_search_target(a["href"])
+                    if not target.startswith(("http://", "https://")):
+                        continue
+                    parsed = urllib.parse.urlparse(target)
+                    host = parsed.netloc.lower().split(":")[0].lstrip("www.")
+                    label = a.get_text(" ", strip=True)
+                    if is_valid_engineering_college_domain(host, f"{label} {target}"):
+                        found[host] = f"{parsed.scheme}://{parsed.netloc}"
+                time.sleep(1.2)
+            except Exception:
+                break
+    print(f"[GOOGLE] Found {len(found)} engineering college domains for {state_name}.", flush=True)
+    return found
+
+
 def discover_via_openalex(state_name, session):
     found = {}
     search_terms = [
@@ -390,7 +499,7 @@ def discover_via_wikidata(state_name, session):
         resp = session.get(
             "https://query.wikidata.org/sparql",
             params={"query": sparql, "format": "json"},
-            headers={"Accept": "application/sparql-results+json", "User-Agent": "FacultyHarvester/1.0"},
+            headers={"Accept": "application/sparql-results+json", "User-Agent": "Mozilla/5.0 FacultyHarvester/1.0"},
             timeout=25,
         )
         if resp.status_code == 200:
@@ -410,7 +519,6 @@ def discover_via_wikidata(state_name, session):
 
 
 def discover_via_wikipedia_lists(state_name, session):
-    """Fetches external college website links from state engineering college lists on Wikipedia."""
     found = {}
     slug_state = urllib.parse.quote(state_name.replace(" ", "_"))
     candidate_wiki_urls = [
@@ -441,7 +549,6 @@ def discover_via_search_fallback(state_name, session):
     found = {}
     for tmpl in SEARCH_TEMPLATES:
         query = tmpl.format(state=state_name)
-        print(f"[SEARCH] Querying: '{query}'", flush=True)
         got_html = ""
         try:
             r1 = session.get("https://lite.duckduckgo.com/lite/", params={"q": query}, timeout=12)
@@ -461,14 +568,8 @@ def discover_via_search_fallback(state_name, session):
         if got_html:
             soup = BeautifulSoup(got_html, "html.parser")
             for a in soup.find_all("a", href=True):
-                href = a["href"].strip()
+                real_url = _unwrap_search_target(a["href"])
                 label = a.get_text(" ", strip=True)
-                if "uddg=" in href:
-                    parsed_qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
-                    real_url = parsed_qs.get("uddg", [""])[0]
-                else:
-                    real_url = href
-
                 if real_url.startswith(("http://", "https://")):
                     parsed = urllib.parse.urlparse(real_url)
                     host = parsed.netloc.lower().split(":")[0].lstrip("www.")
@@ -483,6 +584,8 @@ def discover_engineering_colleges_for_state(state_name):
     session.headers.update(HEADERS)
 
     discovered_roots = {}
+    discovered_roots.update(discover_via_brave(state_name, session))
+    discovered_roots.update(discover_via_google(state_name, session))
     discovered_roots.update(discover_via_openalex(state_name, session))
     discovered_roots.update(discover_via_wikidata(state_name, session))
     discovered_roots.update(discover_via_wikipedia_lists(state_name, session))
@@ -596,7 +699,7 @@ def run_daily_state_harvest():
     completed_states = set(progress.get("completed_states", []))
 
     print(
-        f"[INFO] Starting Every-State Engineering Faculty Harvester | States={len(ALL_INDIAN_STATES)} | Daily Limit={DAILY_TARGET_LIMIT} | IgnoreHistory={IGNORE_HISTORY} | LoadedHistory={len(seen_hashes)}",
+        f"[INFO] Starting Brave-First State Engineering Harvester | States={len(ALL_INDIAN_STATES)} | Daily Limit={DAILY_TARGET_LIMIT} | IgnoreHistory={IGNORE_HISTORY}",
         flush=True,
     )
 
