@@ -24,16 +24,20 @@ target_date = (now_ist - timedelta(days=1)).strftime("%Y-%m-%d")
 
 ZENODO_TOKEN = os.getenv("ZENODO_TOKEN", "").strip()
 PAGE_SIZE = 100 if ZENODO_TOKEN else 25
-MAX_WORKERS = 2
-IGNORE_HISTORY = True  # Set to False after receiving this full batch CSV so daily duplicate filtering resumes
+MAX_WORKERS = 3
+START_PAGE = int(os.getenv("ZENODO_START_PAGE", "30").strip())  # Resumes from Page 30; set to "1" for full run
+IGNORE_HISTORY = True  # Set to False after receiving full batch CSV so daily duplicate filtering resumes
 MAX_API_RECORDS = 10000
-MAX_FULL_PDF_BYTES = 15 * 1024 * 1024  # Up to 15 MB so large PDFs keep last pages intact
+MAX_FULL_PDF_BYTES = 15 * 1024 * 1024
 
-print(f"[INFO] Starting PDF-Only Zenodo Scraper + MX Verifier (size={PAGE_SIZE}, workers={MAX_WORKERS}, ignore_history={IGNORE_HISTORY}) for date: {target_date}", flush=True)
+print(
+    f"[INFO] Starting PDF-Only Zenodo Scraper + MX Verifier (size={PAGE_SIZE}, workers={MAX_WORKERS}, start_page={START_PAGE}, ignore_history={IGNORE_HISTORY}) for date: {target_date}",
+    flush=True,
+)
 
 HISTORY_FILE = "all_collected_emails_history.txt"
 OUTPUT_CSV = f"zenodo_leads_{target_date}.csv"
-MAX_RUNTIME_SECONDS = 320 * 60
+MAX_RUNTIME_SECONDS = 300 * 60  # 5 hours safe cutoff before GitHub's 6h runner limit
 
 BLOCKED_PREFIXES = (
     "publish@", "editor@", "publisher@", "journal@", "contact@",
@@ -59,7 +63,7 @@ TYPO_FIXES = {
 }
 EMAIL_REGEX = re.compile(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b')
 FOOTNOTE_PREFIX_RE = re.compile(r'^[0-9¹²³⁴⁵⁶⁷⁸⁹⁰*†‡§]+')
-FOOTNOTE_SUFFIX_RE = re.compile(r'[¹²³⁴⁵⁶⁷⁸⁹⁰*†‡§]+$')
+FOOTNOTE_SUFFIX_RE = re.compile(r'[0-9¹²³⁴⁵⁶⁷⁸⁹⁰*†‡§]+$')
 VALID_USER_RE = re.compile(r'^[a-z0-9][a-z0-9._%+-]*$')
 VALID_DOMAIN_RE = re.compile(r'^[a-z0-9.-]+\.[a-z]{2,}$')
 
@@ -67,8 +71,10 @@ MX_CACHE = {}
 mx_lock = threading.Lock()
 file_lock = threading.Lock()
 
+
 def hash_email(email):
     return hashlib.sha256(email.lower().strip().encode("utf-8")).hexdigest()
+
 
 def build_headers():
     headers = {
@@ -82,6 +88,7 @@ def build_headers():
         print("[WARN] No ZENODO_TOKEN found; running in guest mode.", flush=True)
     return headers
 
+
 def load_history():
     if IGNORE_HISTORY or not os.path.exists(HISTORY_FILE):
         return set()
@@ -94,6 +101,7 @@ def load_history():
             seen.add(val if "@" not in val and len(val) == 64 else hash_email(val))
     return seen
 
+
 def append_lead_threadsafe(row, email_hash):
     with file_lock:
         with open(OUTPUT_CSV, "a", newline="", encoding="utf-8-sig") as f:
@@ -103,6 +111,7 @@ def append_lead_threadsafe(row, email_hash):
         with open(HISTORY_FILE, "a", encoding="utf-8") as f:
             f.write(email_hash + "\n")
             f.flush()
+
 
 def has_valid_mx(domain):
     with mx_lock:
@@ -117,6 +126,7 @@ def has_valid_mx(domain):
         MX_CACHE[domain] = valid
     return valid
 
+
 def clean_and_verify_email(raw_email):
     email = raw_email.lower().strip()
     if email.count("@") != 1:
@@ -128,7 +138,7 @@ def clean_and_verify_email(raw_email):
     if len(user_part) < 2 and user_part.isdigit():
         return None
 
-    domain = FOOTNOTE_SUFFIX_RE.sub("", domain)
+    domain = FOOTNOTE_SUFFIX_RE.sub("", domain).strip(".")
     if domain in TYPO_FIXES:
         domain = TYPO_FIXES[domain]
 
@@ -145,23 +155,30 @@ def clean_and_verify_email(raw_email):
         return None
     return email
 
+
 def extract_emails_from_text(text):
     found = set()
     if not text:
         return found
     for raw in EMAIL_REGEX.findall(text):
         candidate = raw.lower().strip()
-        stripped = FOOTNOTE_PREFIX_RE.sub("", candidate)
-        for option in (stripped, candidate):
-            if option and "@" in option:
-                user_part = option.split("@", 1)[0]
-                if not user_part:
-                    continue
-                verified = clean_and_verify_email(option)
-                if verified:
-                    found.add(verified)
-                    break
+        if "@" not in candidate:
+            continue
+        user_part, domain = candidate.split("@", 1)
+        clean_user = FOOTNOTE_SUFFIX_RE.sub("", FOOTNOTE_PREFIX_RE.sub("", user_part))
+        options = []
+        if clean_user:
+            options.append(f"{clean_user}@{domain}")
+        if user_part:
+            options.append(candidate)
+
+        for option in options:
+            verified = clean_and_verify_email(option)
+            if verified:
+                found.add(verified)
+                break
     return found
+
 
 def extract_pdf_emails(pdf_bytes):
     found = set()
@@ -180,8 +197,9 @@ def extract_pdf_emails(pdf_bytes):
         pass
     return found
 
-def gentle_get(session, url, params=None, timeout=45, stream=False):
-    for attempt in range(5):
+
+def gentle_get(session, url, params=None, timeout=35, stream=False):
+    for attempt in range(4):
         try:
             resp = session.get(url, params=params, timeout=timeout, stream=stream)
             if resp.status_code == 429:
@@ -196,11 +214,12 @@ def gentle_get(session, url, params=None, timeout=45, stream=False):
                 continue
             return resp
         except requests.RequestException:
-            time.sleep(4)
+            time.sleep(3)
     return None
 
+
 def download_pdf_smart(session, pdf_link):
-    resp = gentle_get(session, pdf_link, timeout=45, stream=True)
+    resp = gentle_get(session, pdf_link, timeout=35, stream=True)
     if resp is None or resp.status_code != 200:
         return b""
     buf = io.BytesIO()
@@ -213,6 +232,7 @@ def download_pdf_smart(session, pdf_link):
     finally:
         resp.close()
     return buf.getvalue()
+
 
 def process_single_record(headers, item):
     rec_id = str(item.get("id", ""))
@@ -229,7 +249,7 @@ def process_single_record(headers, item):
     if not pdf_link:
         return []
 
-    time.sleep(0.4)
+    time.sleep(0.25)
     with requests.Session() as s:
         s.headers.update(headers)
         pdf_bytes = download_pdf_smart(s, pdf_link)
@@ -238,7 +258,8 @@ def process_single_record(headers, item):
             return [(em, title, pdf_link) for em in emails]
     return []
 
-def run_query_slice(session, headers, base_api, query, label, date_str, seen_hashes, new_hashes, seen_record_ids, start_time, saved_count):
+
+def run_query_slice(session, headers, base_api, query, label, date_str, seen_hashes, new_hashes, seen_record_ids, start_time, saved_count, start_pg=1):
     probe_params = {
         "q": query,
         "access_status": "open",
@@ -248,7 +269,7 @@ def run_query_slice(session, headers, base_api, query, label, date_str, seen_has
         "size": PAGE_SIZE,
         "page": 1
     }
-    probe_resp = gentle_get(session, base_api, params=probe_params, timeout=45)
+    probe_resp = gentle_get(session, base_api, params=probe_params, timeout=35)
     if probe_resp is None or probe_resp.status_code != 200:
         print(f"[ERROR] Could not fetch total count for {label}.", flush=True)
         return saved_count
@@ -256,12 +277,13 @@ def run_query_slice(session, headers, base_api, query, label, date_str, seen_has
     total_hits = probe_resp.json().get("hits", {}).get("total", 0)
     usable_hits = min(total_hits, MAX_API_RECORDS)
     total_pages = max(1, (usable_hits + PAGE_SIZE - 1) // PAGE_SIZE)
-    print(f"[INFO] {label}: {total_hits} papers ({total_pages} pages at size={PAGE_SIZE}).", flush=True)
+    effective_start = max(1, min(start_pg, total_pages))
+    print(f"[INFO] {label}: {total_hits} papers ({total_pages} pages at size={PAGE_SIZE}), starting at page {effective_start}.", flush=True)
 
     if total_hits == 0:
         return saved_count
 
-    for pg in range(1, total_pages + 1):
+    for pg in range(effective_start, total_pages + 1):
         if time.time() - start_time > MAX_RUNTIME_SECONDS:
             print("[INFO] Reached safety runtime cutoff. Wrapping up & emailing CSV...", flush=True)
             break
@@ -275,7 +297,11 @@ def run_query_slice(session, headers, base_api, query, label, date_str, seen_has
             "size": PAGE_SIZE,
             "page": pg
         }
-        resp = probe_resp if pg == 1 else gentle_get(session, base_api, params=params, timeout=45)
+        resp = probe_resp if pg == 1 else gentle_get(session, base_api, params=params, timeout=35)
+        if resp is None or resp.status_code != 200:
+            print(f"[WARN] Page {pg} fetch issue; retrying once after 10s...", flush=True)
+            time.sleep(10)
+            resp = gentle_get(session, base_api, params=params, timeout=35)
         if resp is None or resp.status_code != 200:
             print(f"[WARN] Stopping {label} at Page {pg}", flush=True)
             break
@@ -304,9 +330,10 @@ def run_query_slice(session, headers, base_api, query, label, date_str, seen_has
                         masked = f"{em[0]}***@{em.split('@')[1]}"
                         print(f"  [+] ({saved_count}) {masked} [Verified MX]", flush=True)
 
-        time.sleep(0.5)
+        time.sleep(0.3)
 
     return saved_count
+
 
 def harvest_zenodo_fast(date_str):
     start_time = time.time()
@@ -328,7 +355,7 @@ def harvest_zenodo_fast(date_str):
     check_resp = gentle_get(session, base_api, params={
         "q": full_query, "access_status": "open", "resource_type": "publication",
         "file_type": "pdf", "size": 1, "page": 1
-    }, timeout=45)
+    }, timeout=35)
 
     total_daily = 0
     if check_resp is not None and check_resp.status_code == 200:
@@ -353,10 +380,11 @@ def harvest_zenodo_fast(date_str):
             break
         saved_count = run_query_slice(
             session, headers, base_api, q, label, date_str,
-            seen_hashes, new_hashes, seen_record_ids, start_time, saved_count
+            seen_hashes, new_hashes, seen_record_ids, start_time, saved_count, start_pg=START_PAGE
         )
 
     return saved_count
+
 
 def send_mail_with_csv(count):
     gmail_user = os.getenv("GMAIL_USER", "").strip()
@@ -380,6 +408,7 @@ def send_mail_with_csv(count):
         smtp.login(gmail_user, gmail_pass)
         smtp.send_message(msg)
     print(f"[SUCCESS] Mailed {OUTPUT_CSV} ({count} verified leads) to {recipient}", flush=True)
+
 
 if __name__ == "__main__":
     total = 0
