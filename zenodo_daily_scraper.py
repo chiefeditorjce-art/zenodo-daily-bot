@@ -25,8 +25,8 @@ target_date = (now_ist - timedelta(days=1)).strftime("%Y-%m-%d")
 ZENODO_TOKEN = os.getenv("ZENODO_TOKEN", "").strip()
 PAGE_SIZE = 100 if ZENODO_TOKEN else 25
 MAX_WORKERS = 3
-START_PAGE = int(os.getenv("ZENODO_START_PAGE", "30").strip())  # Resumes from Page 30; set to "1" for full run
-IGNORE_HISTORY = True  # Set to False after receiving full batch CSV so daily duplicate filtering resumes
+START_PAGE = int(os.getenv("ZENODO_START_PAGE", "1").strip())
+IGNORE_HISTORY = False
 MAX_API_RECORDS = 10000
 MAX_FULL_PDF_BYTES = 15 * 1024 * 1024
 
