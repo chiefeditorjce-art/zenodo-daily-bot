@@ -15,12 +15,12 @@ from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 
 # ==========================================
-# ENGINEERING-ONLY STATE-WISE FACULTY HARVESTER
-# Starts Fresh From State 1 (Tamil Nadu) -> One State At A Time
+# STRICT SINGLE-STATE-AT-A-TIME FACULTY HARVESTER
+# Moves to next state ONLY after all colleges of current state are crawled
 # Daily Limit: 5,000 MX-Verified Emails -> Auto Mail -> Auto Stop
 # ==========================================
 DAILY_TARGET_LIMIT = int(os.getenv("DAILY_TARGET_LIMIT", "5000").strip())
-RESET_PROGRESS = os.getenv("RESET_PROGRESS", "true").strip().lower() in ("1", "true", "yes")
+RESET_PROGRESS = os.getenv("RESET_PROGRESS", "false").strip().lower() in ("1", "true", "yes")
 MAX_WORKERS = 4
 MAX_PAGES_PER_COLLEGE = 18
 MAX_RUNTIME_SECONDS = 310 * 60
@@ -68,30 +68,15 @@ ALL_INDIAN_STATES = [
 ]
 
 SEARCH_TEMPLATES = [
-    "{state} engineering colleges list official website",
-    "{state} B.Tech engineering colleges faculty email",
-    "{state} technical institute of technology colleges",
+    "{state} engineering college official website faculty",
+    "{state} institute of technology engineering colleges list",
+    "{state} B.Tech engineering department faculty email",
 ]
-
-STRONG_ENGINEERING_HINTS = (
-    "engineering", "engg", "technology", "institute of technology",
-    "b.tech", "btech", "m.tech", "mtech", "polytechnic", "iit", "nit", "iiit",
-    "dtu", "nsut", "pec", "bit", "vit", "mit", "srm", "amrita", "manipal",
-    "cse", "ece", "eee", "mech", "mechanical", "civil", "electronics",
-    "computer science", "information technology", "aeronautical", "chemical",
-    "biotechnology", "mechatronics", "instrumentation", "metallurgy"
-)
 
 FACULTY_KEYWORDS = (
     "faculty", "department", "dept", "staff", "professor", "people",
     "directory", "cse", "ece", "eee", "mech", "civil", "it", "ai",
-    "aiml", "ds", "m.tech", "b.tech", "engineering", "contact"
-)
-
-NON_ENGINEERING_HINTS = (
-    "arts and science", "commerce college", "law college", "homeopathy",
-    "ayurveda", "nursing college", "dental college", "medical college",
-    "pharmacy college", "arts, science", "degree college of arts"
+    "aiml", "ds", "m.tech", "b.tech", "engineering"
 )
 
 SKIP_DOMAINS = (
@@ -104,9 +89,30 @@ SKIP_DOMAINS = (
 )
 
 BLOCKED_PREFIXES = (
+    "dean@", "warden@", "wardens@", "alumni@", "alumna@", "alumnus@",
+    "admission@", "admissions@", "admit@", "enrollment@", "enrolment@",
+    "placement@", "placements@", "tpo@", "trainingandplacement@",
+    "account@", "accounts@", "accounting@", "finance@", "fees@", "fee@",
+    "bank@", "banking@", "cashier@", "bursar@", "audit@", "tender@", "tenders@",
+    "hostel@", "hostels@", "mess@", "canteen@", "transport@", "bus@",
+    "library@", "lib@", "sports@", "athletics@", "cultural@", "nss@", "ncc@",
+    "principal@", "viceprincipal@", "registrar@", "director@", "chairman@",
+    "chancellor@", "vc@", "pro@", "publicrelations@", "media@", "press@",
+    "exam@", "exams@", "examination@", "examinations@", "coe@", "result@", "results@",
+    "hr@", "humanresources@", "careers@", "career@", "jobs@", "recruitment@",
+    "internship@", "internships@", "events@", "event@", "webinar@", "conference@",
+    "info@", "contact@", "contacts@", "office@", "admin@", "administration@",
+    "enquiry@", "enquiries@", "inquiry@", "inquiries@", "help@", "helpdesk@",
+    "support@", "service@", "services@", "feedback@", "grievance@", "antiragging@",
     "noreply@", "no-reply@", "webmaster@", "postmaster@", "hostmaster@",
-    "abuse@", "privacy@", "security@", "billing@", "sales@", "marketing@",
-    "support@", "helpdesk@"
+    "abuse@", "privacy@", "security@", "billing@", "sales@", "marketing@"
+)
+
+BLOCKED_LOCAL_WORDS = (
+    "dean", "warden", "alumni", "admission", "placement", "account",
+    "finance", "bank", "hostel", "transport", "library", "principal",
+    "registrar", "director", "chairman", "exam", "hr", "career", "recruit",
+    "tender", "mess", "sports", "nss", "ncc", "webmaster", "admin", "office"
 )
 
 TYPO_FIXES = {
@@ -217,6 +223,17 @@ def has_valid_mx(domain):
     return valid
 
 
+def is_unwanted_faculty_email(email, user_part):
+    if email.startswith(BLOCKED_PREFIXES):
+        return True
+    tokens = [t for t in re.split(r'[._+-]+', user_part) if t]
+    if tokens and tokens[0] in BLOCKED_LOCAL_WORDS:
+        return True
+    if any(tok in ("alumni", "warden", "admissions", "placement", "hostel", "bank", "accounts", "tender") for tok in tokens):
+        return True
+    return False
+
+
 def clean_and_verify_email(raw_email):
     email = raw_email.lower().strip()
     if email.count("@") != 1:
@@ -235,7 +252,7 @@ def clean_and_verify_email(raw_email):
     email = f"{user_part}@{domain}"
     if not VALID_DOMAIN_RE.match(domain):
         return None
-    if email.startswith(BLOCKED_PREFIXES):
+    if is_unwanted_faculty_email(email, user_part):
         return None
     if domain.endswith((".png", ".jpg", ".jpeg", ".gif", ".svg", ".pdf", ".doc", ".docx", ".css", ".js")):
         return None
@@ -271,28 +288,13 @@ def extract_emails_from_html(html_text, soup):
     return found
 
 
-def is_valid_engineering_domain(netloc, label_hint=""):
+def is_valid_engineering_domain(netloc):
     host = netloc.lower().split(":")[0].lstrip("www.")
     if not host or "." not in host:
         return False
     if any(host == d or host.endswith("." + d) for d in SKIP_DOMAINS):
         return False
-
-    combined = f"{host} {label_hint}".lower()
-    if any(bad in combined for bad in NON_ENGINEERING_HINTS):
-        return False
-
-    if any(eng in combined for eng in STRONG_ENGINEERING_HINTS):
-        return True
-
-    # Allow academic Indian domains unless clearly non-engineering
-    return host.endswith((".ac.in", ".edu.in", ".edu"))
-
-
-def is_engineering_page_content(url, text_lower):
-    if any(bad in text_lower for bad in NON_ENGINEERING_HINTS):
-        return False
-    return any(eng in (url.lower() + " " + text_lower[:3000]) for eng in STRONG_ENGINEERING_HINTS)
+    return host.endswith((".ac.in", ".edu.in", ".edu", ".org.in", ".res.in", ".ernet.in", ".in", ".org"))
 
 
 def discover_via_openalex(state_name, session):
@@ -315,17 +317,16 @@ def discover_via_openalex(state_name, session):
             if not results:
                 break
             for item in results:
-                name = item.get("display_name") or ""
                 hp = (item.get("homepage_url") or "").strip()
                 if hp.startswith(("http://", "https://")):
                     parsed = urllib.parse.urlparse(hp)
                     host = parsed.netloc.lower().split(":")[0].lstrip("www.")
-                    if is_valid_engineering_domain(host, name):
+                    if is_valid_engineering_domain(host):
                         found[host] = f"{parsed.scheme}://{parsed.netloc}"
             time.sleep(0.4)
         except Exception:
             break
-    print(f"[OPENALEX] Found {len(found)} engineering domains for {state_name}.", flush=True)
+    print(f"[OPENALEX] Found {len(found)} domains for {state_name}.", flush=True)
     return found
 
 
@@ -363,7 +364,6 @@ def discover_via_search_fallback(state_name, session):
             soup = BeautifulSoup(got_html, "html.parser")
             for a in soup.find_all("a", href=True):
                 href = a["href"].strip()
-                link_text = a.get_text(" ", strip=True)
                 if "uddg=" in href:
                     parsed_qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
                     real_url = parsed_qs.get("uddg", [""])[0]
@@ -373,7 +373,7 @@ def discover_via_search_fallback(state_name, session):
                 if real_url.startswith(("http://", "https://")):
                     parsed = urllib.parse.urlparse(real_url)
                     host = parsed.netloc.lower().split(":")[0].lstrip("www.")
-                    if is_valid_engineering_domain(host, f"{link_text} {real_url}"):
+                    if is_valid_engineering_domain(host):
                         found[host] = f"{parsed.scheme}://{parsed.netloc}"
 
         time.sleep(1.5)
@@ -417,11 +417,6 @@ def crawl_engineering_site(host, root_url):
 
                 html = resp.text
                 soup = BeautifulSoup(html, "html.parser")
-                page_text = soup.get_text(" ", strip=True).lower()
-
-                if not is_engineering_page_content(url, page_text):
-                    continue
-
                 emails = extract_emails_from_html(html, soup)
                 for em in emails:
                     results.append((em, url))
@@ -469,8 +464,8 @@ def send_mail_with_csvs(csv_files, total_saved, summary_lines):
     msg["To"] = recipient
     body = (
         f"Daily Engineering College Faculty Harvest Report ({ist_now}):\n"
-        f"Total New MX-Verified Engineering Faculty Emails Collected Today: {total_saved} (Target Cap: {DAILY_TARGET_LIMIT})\n\n"
-        + ("\n".join(summary_lines) if summary_lines else "No new engineering faculty emails found in this run.")
+        f"Total New MX-Verified Faculty Emails Collected Today: {total_saved} (Target Cap: {DAILY_TARGET_LIMIT})\n\n"
+        + ("\n".join(summary_lines) if summary_lines else "No new faculty emails found in this run.")
     )
     msg.set_content(body)
 
@@ -500,7 +495,7 @@ def run_daily_state_harvest():
     completed_states = set(progress.get("completed_states", []))
 
     print(
-        f"[INFO] Starting Engineering-Only State Harvester | Total States={len(ALL_INDIAN_STATES)} | Daily Limit={DAILY_TARGET_LIMIT} | History={len(seen_hashes)}",
+        f"[INFO] Starting Strict One-State-At-A-Time Harvester | Total States={len(ALL_INDIAN_STATES)} | Daily Limit={DAILY_TARGET_LIMIT} | History={len(seen_hashes)}",
         flush=True,
     )
 
@@ -517,7 +512,7 @@ def run_daily_state_harvest():
 
     for idx in range(start_idx, len(ALL_INDIAN_STATES)):
         if today_saved >= DAILY_TARGET_LIMIT:
-            print(f"[TARGET REACHED] Collected {today_saved}/{DAILY_TARGET_LIMIT} engineering emails today. Stopping cleanly!", flush=True)
+            print(f"[TARGET REACHED] Collected {today_saved}/{DAILY_TARGET_LIMIT} faculty emails today. Stopping cleanly!", flush=True)
             break
         if time.time() - start_time > MAX_RUNTIME_SECONDS:
             print("[INFO] Reached safety runtime cutoff. Wrapping up & sending mail...", flush=True)
@@ -534,13 +529,11 @@ def run_daily_state_harvest():
         print(f"\n================ [STATE {idx + 1}/{len(ALL_INDIAN_STATES)}: {state_name} -> {state_csv}] ================", flush=True)
         college_map = discover_engineering_colleges_for_state(state_name)
         pending_colleges = [(h, u) for h, u in college_map.items() if h not in visited_domains]
-        print(f"[INFO] {state_name}: {len(pending_colleges)} new engineering college domains to crawl.", flush=True)
+        print(f"[INFO] {state_name}: {len(pending_colleges)} pending college domains to crawl.", flush=True)
 
-        if not pending_colleges:
-            print(f"[INFO] No new engineering domains found for {state_name} in this pass; will re-check later.", flush=True)
-            progress["current_state_index"] = idx + 1
-            save_progress(progress)
-            continue
+        # Keep current_state_index pinned to this state until ALL pending colleges in this state are crawled
+        progress["current_state_index"] = idx
+        save_progress(progress)
 
         batch_size = MAX_WORKERS * 2
         state_finished = True
@@ -570,7 +563,7 @@ def run_daily_state_harvest():
                                 touched_csvs.append(state_csv)
                             append_lead_threadsafe(
                                 state_csv,
-                                [state_name, host, em, "Verified MX (Engineering Faculty)", src_url, ist_date],
+                                [state_name, host, em, "Verified MX (Faculty)", src_url, ist_date],
                                 em_hash,
                             )
                             masked = f"{em[0]}***@{em.split('@')[1]}"
@@ -582,15 +575,19 @@ def run_daily_state_harvest():
             save_progress(progress)
 
         if state_saved_today > 0:
-            summary_lines.append(f"- {state_name} ({state_csv}): {state_saved_today} new verified engineering faculty emails")
+            summary_lines.append(f"- {state_name} ({state_csv}): {state_saved_today} new verified faculty emails")
 
-        if state_finished and today_saved < DAILY_TARGET_LIMIT:
+        # Move to the next state ONLY if all pending colleges of the current state were crawled without hitting the 5k cap or timeout
+        if state_finished and today_saved < DAILY_TARGET_LIMIT and (time.time() - start_time <= MAX_RUNTIME_SECONDS):
             completed_states.add(state_name)
             progress["current_state_index"] = idx + 1
             progress["completed_states"] = list(completed_states)
             progress["visited_domains"] = list(visited_domains)
             save_progress(progress)
-            print(f"[STATE COMPLETE] Finished {state_name}! Moving to next state...", flush=True)
+            print(f"[STATE COMPLETE] All colleges crawled for {state_name}! Moving to next state...", flush=True)
+        else:
+            print(f"[STATE IN PROGRESS] Stopping run on {state_name}; next run will continue remaining colleges of {state_name}.", flush=True)
+            break
 
     return touched_csvs, today_saved, summary_lines
 
@@ -600,5 +597,5 @@ if __name__ == "__main__":
     try:
         csvs, total, summary = run_daily_state_harvest()
     finally:
-        print(f"[FINAL] Total MX-verified engineering faculty leads collected today: {total}", flush=True)
+        print(f"[FINAL] Total MX-verified faculty leads collected today: {total}", flush=True)
         send_mail_with_csvs(csvs, total, summary)
