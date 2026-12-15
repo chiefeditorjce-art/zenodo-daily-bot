@@ -15,12 +15,12 @@ from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 
 # ==========================================
-# STRICT SINGLE-STATE-AT-A-TIME FACULTY HARVESTER
-# Moves to next state ONLY after all colleges of current state are crawled
+# RELIABLE ENGINEERING FACULTY HARVESTER
+# Sources: OpenAlex API + Wikidata SPARQL (Official Websites) + Fallback Search
 # Daily Limit: 5,000 MX-Verified Emails -> Auto Mail -> Auto Stop
 # ==========================================
 DAILY_TARGET_LIMIT = int(os.getenv("DAILY_TARGET_LIMIT", "5000").strip())
-RESET_PROGRESS = os.getenv("RESET_PROGRESS", "false").strip().lower() in ("1", "true", "yes")
+RESET_PROGRESS = os.getenv("RESET_PROGRESS", "true").strip().lower() in ("1", "true", "yes")
 MAX_WORKERS = 4
 MAX_PAGES_PER_COLLEGE = 18
 MAX_RUNTIME_SECONDS = 310 * 60
@@ -68,9 +68,9 @@ ALL_INDIAN_STATES = [
 ]
 
 SEARCH_TEMPLATES = [
-    "{state} engineering college official website faculty",
-    "{state} institute of technology engineering colleges list",
-    "{state} B.Tech engineering department faculty email",
+    "{state} engineering colleges official website",
+    "{state} institute of technology faculty",
+    "{state} B.Tech engineering colleges",
 ]
 
 FACULTY_KEYWORDS = (
@@ -80,12 +80,12 @@ FACULTY_KEYWORDS = (
 )
 
 SKIP_DOMAINS = (
-    "wikipedia.org", "shiksha.com", "collegedunia.com", "careers360.com",
-    "getmyuni.com", "targetstudy.com", "justdial.com", "indiamart.com",
-    "facebook.com", "instagram.com", "linkedin.com", "twitter.com", "x.com",
-    "youtube.com", "google.com", "duckduckgo.com", "bing.com", "yahoo.com",
-    "amazon.in", "flipkart.com", "quora.com", "reddit.com", "aicte-india.org",
-    "ugc.ac.in", "nirfindia.org", "openalex.org"
+    "wikipedia.org", "wikidata.org", "shiksha.com", "collegedunia.com",
+    "careers360.com", "getmyuni.com", "targetstudy.com", "justdial.com",
+    "indiamart.com", "facebook.com", "instagram.com", "linkedin.com",
+    "twitter.com", "x.com", "youtube.com", "google.com", "duckduckgo.com",
+    "bing.com", "yahoo.com", "amazon.in", "flipkart.com", "quora.com",
+    "reddit.com", "aicte-india.org", "ugc.ac.in", "nirfindia.org", "openalex.org"
 )
 
 BLOCKED_PREFIXES = (
@@ -288,7 +288,7 @@ def extract_emails_from_html(html_text, soup):
     return found
 
 
-def is_valid_engineering_domain(netloc):
+def is_valid_college_domain(netloc):
     host = netloc.lower().split(":")[0].lstrip("www.")
     if not host or "." not in host:
         return False
@@ -299,34 +299,81 @@ def is_valid_engineering_domain(netloc):
 
 def discover_via_openalex(state_name, session):
     found = {}
-    for page in range(1, 7):
-        try:
-            resp = session.get(
-                "https://api.openalex.org/institutions",
-                params={
-                    "search": f"{state_name} engineering institute technology",
-                    "filter": "country_code:IN",
-                    "per-page": 100,
-                    "page": page,
-                },
-                timeout=20,
-            )
-            if resp.status_code != 200:
+    search_terms = [
+        state_name,
+        f"{state_name} engineering",
+        f"{state_name} technology",
+    ]
+    for term in search_terms:
+        for page in range(1, 5):
+            try:
+                resp = session.get(
+                    "https://api.openalex.org/institutions",
+                    params={
+                        "search": term,
+                        "filter": "country_code:IN",
+                        "per-page": 100,
+                        "page": page,
+                    },
+                    timeout=20,
+                )
+                if resp.status_code != 200:
+                    break
+                results = resp.json().get("results") or []
+                if not results:
+                    break
+                for item in results:
+                    hp = (item.get("homepage_url") or "").strip()
+                    if hp.startswith(("http://", "https://")):
+                        parsed = urllib.parse.urlparse(hp)
+                        host = parsed.netloc.lower().split(":")[0].lstrip("www.")
+                        if is_valid_college_domain(host):
+                            found[host] = f"{parsed.scheme}://{parsed.netloc}"
+                time.sleep(0.3)
+            except Exception:
                 break
-            results = resp.json().get("results") or []
-            if not results:
-                break
-            for item in results:
-                hp = (item.get("homepage_url") or "").strip()
-                if hp.startswith(("http://", "https://")):
-                    parsed = urllib.parse.urlparse(hp)
-                    host = parsed.netloc.lower().split(":")[0].lstrip("www.")
-                    if is_valid_engineering_domain(host):
-                        found[host] = f"{parsed.scheme}://{parsed.netloc}"
-            time.sleep(0.4)
-        except Exception:
-            break
     print(f"[OPENALEX] Found {len(found)} domains for {state_name}.", flush=True)
+    return found
+
+
+def discover_via_wikidata(state_name, session):
+    """Fetches Indian universities/colleges and official websites from Wikidata SPARQL API."""
+    found = {}
+    escaped_state = state_name.replace('"', '\\"')
+    sparql = f"""
+    SELECT DISTINCT ?item ?itemLabel ?website WHERE {{
+      ?item wdt:P17 wd:Q668;
+            wdt:P31/wdt:P279* wd:Q3918;
+            wdt:P856 ?website.
+      ?item rdfs:label ?itemLabel.
+      FILTER(LANG(?itemLabel) = "en")
+      FILTER(CONTAINS(LCASE(?itemLabel), LCASE("{escaped_state}")) || EXISTS {{
+        ?item wdt:P131* ?loc.
+        ?loc rdfs:label ?locLabel.
+        FILTER(LANG(?locLabel) = "en" && CONTAINS(LCASE(?locLabel), LCASE("{escaped_state}")))
+      }})
+    }}
+    LIMIT 300
+    """
+    try:
+        resp = session.get(
+            "https://query.wikidata.org/sparql",
+            params={"query": sparql, "format": "json"},
+            headers={"Accept": "application/sparql-results+json", "User-Agent": "FacultyHarvester/1.0"},
+            timeout=25,
+        )
+        if resp.status_code == 200:
+            bindings = resp.json().get("results", {}).get("bindings", [])
+            for row in bindings:
+                ws = (row.get("website", {}).get("value") or "").strip()
+                if ws.startswith(("http://", "https://")):
+                    parsed = urllib.parse.urlparse(ws)
+                    host = parsed.netloc.lower().split(":")[0].lstrip("www.")
+                    if is_valid_college_domain(host):
+                        found[host] = f"{parsed.scheme}://{parsed.netloc}"
+    except Exception:
+        pass
+    print(f"[WIKIDATA] Found {len(found)} domains for {state_name}.", flush=True)
     return found
 
 
@@ -335,14 +382,9 @@ def discover_via_search_fallback(state_name, session):
     for tmpl in SEARCH_TEMPLATES:
         query = tmpl.format(state=state_name)
         print(f"[SEARCH] Querying: '{query}'", flush=True)
-
         got_html = ""
         try:
-            r1 = session.get(
-                "https://lite.duckduckgo.com/lite/",
-                params={"q": query},
-                timeout=15,
-            )
+            r1 = session.get("https://lite.duckduckgo.com/lite/", params={"q": query}, timeout=12)
             if r1.status_code == 200 and "result-link" in r1.text:
                 got_html = r1.text
         except Exception:
@@ -350,15 +392,11 @@ def discover_via_search_fallback(state_name, session):
 
         if not got_html:
             try:
-                r2 = session.get(
-                    "https://www.bing.com/search",
-                    params={"q": query, "count": 25},
-                    timeout=15,
-                )
+                r2 = session.get("https://www.bing.com/search", params={"q": query, "count": 20}, timeout=12)
                 if r2.status_code == 200:
                     got_html = r2.text
-            except Exception as exc:
-                print(f"[WARN] Search error for '{query}': {exc}", flush=True)
+            except Exception:
+                pass
 
         if got_html:
             soup = BeautifulSoup(got_html, "html.parser")
@@ -373,10 +411,9 @@ def discover_via_search_fallback(state_name, session):
                 if real_url.startswith(("http://", "https://")):
                     parsed = urllib.parse.urlparse(real_url)
                     host = parsed.netloc.lower().split(":")[0].lstrip("www.")
-                    if is_valid_engineering_domain(host):
+                    if is_valid_college_domain(host):
                         found[host] = f"{parsed.scheme}://{parsed.netloc}"
-
-        time.sleep(1.5)
+        time.sleep(1.0)
     return found
 
 
@@ -384,11 +421,12 @@ def discover_engineering_colleges_for_state(state_name):
     session = requests.Session()
     session.headers.update(HEADERS)
 
-    discovered_roots = discover_via_openalex(state_name, session)
-    search_roots = discover_via_search_fallback(state_name, session)
-    discovered_roots.update(search_roots)
+    discovered_roots = {}
+    discovered_roots.update(discover_via_openalex(state_name, session))
+    discovered_roots.update(discover_via_wikidata(state_name, session))
+    discovered_roots.update(discover_via_search_fallback(state_name, session))
 
-    print(f"[DISCOVERY] Total {len(discovered_roots)} engineering college domains for {state_name}.", flush=True)
+    print(f"[DISCOVERY] Total {len(discovered_roots)} candidate college domains for {state_name}.", flush=True)
     return discovered_roots
 
 
@@ -495,7 +533,7 @@ def run_daily_state_harvest():
     completed_states = set(progress.get("completed_states", []))
 
     print(
-        f"[INFO] Starting Strict One-State-At-A-Time Harvester | Total States={len(ALL_INDIAN_STATES)} | Daily Limit={DAILY_TARGET_LIMIT} | History={len(seen_hashes)}",
+        f"[INFO] Starting Engineering Faculty Harvester | Total States={len(ALL_INDIAN_STATES)} | Daily Limit={DAILY_TARGET_LIMIT} | History={len(seen_hashes)}",
         flush=True,
     )
 
@@ -523,7 +561,6 @@ def run_daily_state_harvest():
             continue
 
         state_csv = sanitize_state_filename(state_name)
-        ensure_state_csv(state_csv)
         state_saved_today = 0
 
         print(f"\n================ [STATE {idx + 1}/{len(ALL_INDIAN_STATES)}: {state_name} -> {state_csv}] ================", flush=True)
@@ -531,10 +568,14 @@ def run_daily_state_harvest():
         pending_colleges = [(h, u) for h, u in college_map.items() if h not in visited_domains]
         print(f"[INFO] {state_name}: {len(pending_colleges)} pending college domains to crawl.", flush=True)
 
-        # Keep current_state_index pinned to this state until ALL pending colleges in this state are crawled
         progress["current_state_index"] = idx
         save_progress(progress)
 
+        if not pending_colleges:
+            print(f"[INFO] No new domains found for {state_name} right now; keeping {state_name} open for future runs.", flush=True)
+            continue
+
+        ensure_state_csv(state_csv)
         batch_size = MAX_WORKERS * 2
         state_finished = True
 
@@ -577,7 +618,6 @@ def run_daily_state_harvest():
         if state_saved_today > 0:
             summary_lines.append(f"- {state_name} ({state_csv}): {state_saved_today} new verified faculty emails")
 
-        # Move to the next state ONLY if all pending colleges of the current state were crawled without hitting the 5k cap or timeout
         if state_finished and today_saved < DAILY_TARGET_LIMIT and (time.time() - start_time <= MAX_RUNTIME_SECONDS):
             completed_states.add(state_name)
             progress["current_state_index"] = idx + 1
