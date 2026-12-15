@@ -16,10 +16,9 @@ from email.message import EmailMessage
 
 # ==========================================
 # EVERY-STATE ENGINEERING COLLEGE FACULTY HARVESTER
-# - IGNORE_HISTORY = True (does not skip past history emails; only deduplicates within current run)
 # - Starts fresh from Tamil Nadu (State 1/36) -> moves to next state ONLY after current state is done
-# - Engineering college discovery + strict junk email prefix block + MX check
-# - Stops at 5,000 daily verified emails -> emails state CSV(s) -> resumes next run
+# - Multi-source discovery: OpenAlex + Wikidata + Wikipedia/Directory external college links + Search fallback
+# - Strict junk email prefix block + MX verification + 5,000 daily verified cap -> Auto Mail -> Auto Stop
 # ==========================================
 DAILY_TARGET_LIMIT = int(os.getenv("DAILY_TARGET_LIMIT", "5000").strip())
 RESET_PROGRESS = os.getenv("RESET_PROGRESS", "true").strip().lower() in ("1", "true", "yes")
@@ -98,12 +97,13 @@ BLOCKED_COLLEGE_SIGNALS = (
 )
 
 SKIP_DOMAINS = (
-    "wikipedia.org", "wikidata.org", "shiksha.com", "collegedunia.com",
-    "careers360.com", "getmyuni.com", "targetstudy.com", "justdial.com",
-    "indiamart.com", "facebook.com", "instagram.com", "linkedin.com",
-    "twitter.com", "x.com", "youtube.com", "google.com", "duckduckgo.com",
-    "bing.com", "yahoo.com", "amazon.in", "flipkart.com", "quora.com",
-    "reddit.com", "aicte-india.org", "ugc.ac.in", "nirfindia.org", "openalex.org"
+    "wikipedia.org", "wikidata.org", "wikimedia.org", "shiksha.com",
+    "collegedunia.com", "careers360.com", "getmyuni.com", "targetstudy.com",
+    "justdial.com", "indiamart.com", "facebook.com", "instagram.com",
+    "linkedin.com", "twitter.com", "x.com", "youtube.com", "google.com",
+    "duckduckgo.com", "bing.com", "yahoo.com", "amazon.in", "flipkart.com",
+    "quora.com", "reddit.com", "aicte-india.org", "ugc.ac.in", "nirfindia.org",
+    "openalex.org"
 )
 
 BLOCKED_PREFIXES = (
@@ -329,18 +329,19 @@ def discover_via_openalex(state_name, session):
     search_terms = [
         f"{state_name} engineering",
         f"{state_name} technology",
+        f"{state_name} institute",
         f"{state_name} college",
         f"{state_name} university",
+        state_name,
     ]
     for term in search_terms:
-        for page in range(1, 7):
+        for page in range(1, 8):
             try:
                 resp = session.get(
                     "https://api.openalex.org/institutions",
                     params={
                         "search": term,
-                        "filter": "country_code:IN",
-                        "per-page": 100,
+                        "per-page": 200,
                         "page": page,
                     },
                     timeout=20,
@@ -352,13 +353,16 @@ def discover_via_openalex(state_name, session):
                     break
                 for item in results:
                     name = item.get("display_name") or ""
+                    country = (item.get("country_code") or "").upper()
                     hp = (item.get("homepage_url") or "").strip()
+                    if country and country != "IN":
+                        continue
                     if hp.startswith(("http://", "https://")):
                         parsed = urllib.parse.urlparse(hp)
                         host = parsed.netloc.lower().split(":")[0].lstrip("www.")
-                        if is_valid_engineering_college_domain(host, name):
+                        if is_valid_engineering_college_domain(host, f"{name} {state_name}"):
                             found[host] = f"{parsed.scheme}://{parsed.netloc}"
-                time.sleep(0.3)
+                time.sleep(0.25)
             except Exception:
                 break
     print(f"[OPENALEX] Found {len(found)} engineering college domains for {state_name}.", flush=True)
@@ -371,7 +375,6 @@ def discover_via_wikidata(state_name, session):
     sparql = f"""
     SELECT DISTINCT ?item ?itemLabel ?website WHERE {{
       ?item wdt:P17 wd:Q668;
-            wdt:P31/wdt:P279* wd:Q3918;
             wdt:P856 ?website.
       ?item rdfs:label ?itemLabel.
       FILTER(LANG(?itemLabel) = "en")
@@ -381,7 +384,7 @@ def discover_via_wikidata(state_name, session):
         FILTER(LANG(?locLabel) = "en" && CONTAINS(LCASE(?locLabel), LCASE("{escaped_state}")))
       }})
     }}
-    LIMIT 400
+    LIMIT 500
     """
     try:
         resp = session.get(
@@ -403,6 +406,34 @@ def discover_via_wikidata(state_name, session):
     except Exception:
         pass
     print(f"[WIKIDATA] Found {len(found)} engineering college domains for {state_name}.", flush=True)
+    return found
+
+
+def discover_via_wikipedia_lists(state_name, session):
+    """Fetches external college website links from state engineering college lists on Wikipedia."""
+    found = {}
+    slug_state = urllib.parse.quote(state_name.replace(" ", "_"))
+    candidate_wiki_urls = [
+        f"https://en.wikipedia.org/wiki/List_of_engineering_colleges_in_{slug_state}",
+        f"https://en.wikipedia.org/wiki/List_of_institutions_of_higher_education_in_{slug_state}",
+    ]
+    for wurl in candidate_wiki_urls:
+        try:
+            resp = session.get(wurl, timeout=18)
+            if resp.status_code != 200:
+                continue
+            soup = BeautifulSoup(resp.text, "html.parser")
+            for a in soup.find_all("a", href=True):
+                href = a["href"].strip()
+                label = a.get_text(" ", strip=True)
+                if href.startswith(("http://", "https://")):
+                    parsed = urllib.parse.urlparse(href)
+                    host = parsed.netloc.lower().split(":")[0].lstrip("www.")
+                    if is_valid_engineering_college_domain(host, f"{label} {href}"):
+                        found[host] = f"{parsed.scheme}://{parsed.netloc}"
+        except Exception:
+            continue
+    print(f"[WIKIPEDIA-LISTS] Found {len(found)} engineering college domains for {state_name}.", flush=True)
     return found
 
 
@@ -454,6 +485,7 @@ def discover_engineering_colleges_for_state(state_name):
     discovered_roots = {}
     discovered_roots.update(discover_via_openalex(state_name, session))
     discovered_roots.update(discover_via_wikidata(state_name, session))
+    discovered_roots.update(discover_via_wikipedia_lists(state_name, session))
     discovered_roots.update(discover_via_search_fallback(state_name, session))
 
     print(f"[DISCOVERY] Total {len(discovered_roots)} engineering college domains for {state_name}.", flush=True)
