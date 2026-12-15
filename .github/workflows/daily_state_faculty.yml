@@ -1,0 +1,63 @@
+name: Daily State-Wise Faculty Email Harvester
+
+on:
+  schedule:
+    # Runs daily at 18:30 UTC (12:00 AM IST)
+    - cron: '30 18 * * *'
+  workflow_dispatch:
+    inputs:
+      daily_limit:
+        description: 'Daily MX-verified email stop target'
+        required: false
+        default: '5000'
+
+permissions:
+  contents: read
+
+jobs:
+  harvest-faculty:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests beautifulsoup4 dnspython
+
+      - name: Restore state progress & duplicate history
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            all_collected_emails_history.txt
+            state_progress.json
+            faculty_leads_*.csv
+          key: state-faculty-progress-${{ github.run_id }}
+          restore-keys: |
+            state-faculty-progress-
+
+      - name: Run State-Wise Faculty Harvester (5k Daily Cap)
+        env:
+          DAILY_TARGET_LIMIT: ${{ github.event.inputs.daily_limit || '5000' }}
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          RECIPIENT_EMAIL: ${{ secrets.RECIPIENT_EMAIL }}
+        run: python state_faculty_harvester.py
+
+      - name: Save state progress & duplicate history
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            all_collected_emails_history.txt
+            state_progress.json
+            faculty_leads_*.csv
+          key: state-faculty-progress-${{ github.run_id }}
